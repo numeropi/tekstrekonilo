@@ -573,6 +573,20 @@ class Tekstrekonilo:
         self.butono_ocr_txt.config(state=stato)
         self.butono_haltigi.config(state="disabled" if liberaj else "normal")
 
+    def _markoj_ŝanĝitaj(self):
+        """Post ŝanĝo de markoj: se laboro kuras, tuj rekalkulu ETA kaj nombrojn."""
+        if self._laboras() and self.eta_kalkulilo is not None:
+            self._lasta_titola_ĝisdatigo = 0.0
+            self._ĝisdatigi_ĉion()
+
+    @staticmethod
+    def _eroj_por_progreso(eroj):
+        """Eroj de la kuranta laboro kiuj kalkuliĝas en ETA/nombroj: sen la
+        ankoraŭ ne prilaboritaj eroj kiujn la uzanto malmarkis."""
+        return [e for e in eroj
+                if not (kerno.ero_prokrastita_pro_malmarko(e)
+                        and (e.stato or "").startswith("atendas"))]
+
     def _laboras(self):
         return ((self.planilo is not None and self.planilo.is_alive())
                 or (self.reduktisto is not None and self.reduktisto.is_alive()))
@@ -850,25 +864,29 @@ class Tekstrekonilo:
             iid = self.arbo.identify_row(evento.y)
             e = self.eroj_laŭ_iid.get(iid)
             if e:
-                e.markita = not e.markita
+                kerno.baskuli_markon(e)
                 self._ĝisdatigi_vicon(e)
+                self._markoj_ŝanĝitaj()
                 return "break"
 
     def _baskuli_elektitajn(self):
         for e in self._elektitaj():
-            e.markita = not e.markita
+            kerno.baskuli_markon(e)
             self._ĝisdatigi_vicon(e)
+        self._markoj_ŝanĝitaj()
         return "break"
 
     def _marki_elektitajn(self, valoro):
         for e in self._elektitaj():
-            e.markita = valoro
+            kerno.agordi_markon(e, valoro)
             self._ĝisdatigi_vicon(e)
+        self._markoj_ŝanĝitaj()
 
     def marki_ĉiujn(self, valoro):
         for e in self.eroj:
-            e.markita = valoro
+            kerno.agordi_markon(e, valoro)
             self._ĝisdatigi_vicon(e)
+        self._markoj_ŝanĝitaj()
 
     def _dekstra_klako(self, evento):
         iid = self.arbo.identify_row(evento.y)
@@ -1007,6 +1025,7 @@ class Tekstrekonilo:
             e.stato, e.progreso, e.farita_paĝoj, e.eraro = "atendas", 0.0, 0, ""
             self._ĝisdatigi_vicon(e)
         self.protokolo("tail -f %s" % self.protokolo.vojo)
+        kerno.prepari_markojn_de_laboro(markitaj)
         self.planilo = kerno.Planilo(
             markitaj, ĝeneralaj, int(round(self.var_cpu.get() / 5.0) * 5),
             {"devigi": self.var_devigi.get(), "verapdf": self.var_verapdf.get(),
@@ -1047,6 +1066,7 @@ class Tekstrekonilo:
         self.protokolo("tail -f %s" % self.protokolo.vojo)
         self.protokolo("Krei ocr.txt: nur %s (%s), sen krei nek anstataŭigi OCR-PDF-ojn"
                        % (kerno.EPO_NOR_SUFIKSO, kerno.EPO_NOR_LINGVOJ), kruda=True)
+        kerno.prepari_markojn_de_laboro(markitaj)
         self.planilo = kerno.Planilo(
             markitaj, ĝeneralaj, int(round(self.var_cpu.get() / 5.0) * 5),
             {"nur_teksto": True},
@@ -1105,6 +1125,7 @@ class Tekstrekonilo:
         for e in bildaj:
             e.stato, e.progreso, e.farita_paĝoj, e.eraro = "atendas redukton", 0.0, 0, ""
             self._ĝisdatigi_vicon(e)
+        kerno.prepari_markojn_de_laboro(bildaj)
         self.reduktisto = kerno.Reduktisto(
             bildaj, self.protokolo,
             sciigi=lambda e: self.vico.put(("ero", e)),
@@ -1244,7 +1265,7 @@ class Tekstrekonilo:
             self._ĝisdatigi_vicon(e)
         self._ĝisdatigotaj.clear()
         if self.planilo is not None and self.planilo.is_alive():
-            eroj = self.planilo.eroj
+            eroj = self._eroj_por_progreso(self.planilo.eroj)
             paĝoj = sum(e.paĝoj for e in eroj) or 1
             faritaj = sum(e.paĝoj * e.progreso if e.paĝoj else 0 for e in eroj)
             self.tuta_progreso["value"] = int(1000 * faritaj / paĝoj)
@@ -1260,7 +1281,7 @@ class Tekstrekonilo:
                     self._lasta_titola_ĝisdatigo = nun_m
                     self._agordi_titolon(titolo)
         elif self.reduktisto is not None and self.reduktisto.is_alive():
-            eroj = self.reduktisto.eroj
+            eroj = self._eroj_por_progreso(self.reduktisto.eroj)
             paĝoj = sum(e.paĝoj for e in eroj) or 1
             faritaj = sum(e.farita_paĝoj for e in eroj)
             self.tuta_progreso["value"] = int(1000 * faritaj / paĝoj)

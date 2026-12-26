@@ -214,6 +214,55 @@ def instal_instrukcioj(kodoj):
 # Eroj kaj ilia analizo
 # ---------------------------------------------------------------------------
 
+# --- markoj (☑/☐) dum kuranta laboro ---------------------------------------
+# La uzanto povas malmarki erojn dum OCR / «Krei ocr.txt» / «Redukti bildojn».
+# Ero de la kuranta laboro, kiu estis markita je la komenco (aŭ poste) kaj estas
+# malmarkita kiam la laboro atingas ĝin, estas preterlasita.  Se ĝi estas
+# remarkita antaŭ ol la laboro finiĝas, ĝi estas prilaborita.
+MARKO_SERURO = threading.Lock()
+
+
+def prepari_markojn_de_laboro(eroj):
+    """Voku (en la ĉefa fadeno) antaŭ ol lanĉi laboron super ĉi tiuj eroj."""
+    with MARKO_SERURO:
+        for e in eroj:
+            e.en_kuranta_laboro = True
+            e.iam_markita_en_laboro = bool(e.markita)
+
+
+def fini_markojn_de_laboro(eroj):
+    with MARKO_SERURO:
+        for e in eroj:
+            e.en_kuranta_laboro = False
+
+
+def agordi_markon(ero, valoro):
+    with MARKO_SERURO:
+        ero.markita = bool(valoro)
+        if ero.markita and getattr(ero, "en_kuranta_laboro", False):
+            ero.iam_markita_en_laboro = True
+
+
+def baskuli_markon(ero):
+    with MARKO_SERURO:
+        ero.markita = not ero.markita
+        if ero.markita and getattr(ero, "en_kuranta_laboro", False):
+            ero.iam_markita_en_laboro = True
+
+
+# Sekundoj kiujn la laboro atendas remarkon kiam ĉiuj restantaj eroj estas
+# malmarkitaj kaj nenio kuras; poste la malmarkitaj estas preterlasitaj.
+ATENDO_REMARKO = 15
+
+
+def ero_prokrastita_pro_malmarko(ero):
+    """True se la ero apartenas al la kuranta laboro sed nun estas malmarkita
+    (kaj estis markita je la komenco aŭ poste)."""
+    with MARKO_SERURO:
+        return (getattr(ero, "en_kuranta_laboro", False) and not ero.markita
+                and getattr(ero, "iam_markita_en_laboro", False))
+
+
 class Ero:
     """Unu ero de la listo: PDF-dosiero aŭ dosierujo kun skanitaj bildoj."""
 
@@ -1340,6 +1389,7 @@ class Planilo(threading.Thread):
         self.komenco = time.time()
         self.lasta_nomo = ""
         self.lastaj_lingvoj = ĝeneralaj_lingvoj
+        self._malmarkitaj_ekde = None
 
     def ŝanĝi_celon(self, celo):
         if int(celo) != int(self.celo):
@@ -1423,11 +1473,30 @@ class Planilo(threading.Thread):
                     l.daŭrigi()
                     aktivaj.append(l)
                     uzataj += l.taskoj
+            if atendantaj and not self.kurantaj and all(
+                    ero_prokrastita_pro_malmarko(e) for e in atendantaj):
+                # nenio plu farebla krom se la uzanto remarkas iun: donu iom da tempo
+                if self._malmarkitaj_ekde is None:
+                    self._malmarkitaj_ekde = nun
+                    self.protokolo("Ĉiuj restantaj eroj estas malmarkitaj; se neniu estos "
+                                   "remarkita post %d s, la laboro finiĝos."
+                                   % ATENDO_REMARKO, kruda=True)
+                elif nun - self._malmarkitaj_ekde >= ATENDO_REMARKO:
+                    break
+            else:
+                self._malmarkitaj_ekde = None
             libera = buĝeto - uzataj
             if (atendantaj and libera > 0 and not any(l.paŭzita for l in self.kurantaj)):
                 n = min(len(atendantaj), libera)
                 taskoj = max(1, libera // n)
-                ero = atendantaj.popleft()
+                indekso = next((i for i, e in enumerate(atendantaj)
+                                if not ero_prokrastita_pro_malmarko(e)), None)
+                if indekso is None:
+                    # ĉiuj atendantaj estas malmarkitaj: atendu remarkon aŭ finon
+                    time.sleep(0.5)
+                    continue
+                ero = atendantaj[indekso]
+                del atendantaj[indekso]
                 lingvoj = normigi_lingvojn(ero.lingvoj or self.ĝeneralaj_lingvoj)
                 self.lastaj_lingvoj = lingvoj
                 l = Laboro(ero, lingvoj, taskoj, self.opcioj, self.protokolo, self.sciigi)
@@ -1439,9 +1508,16 @@ class Planilo(threading.Thread):
             time.sleep(0.5)
         for l in self.kurantaj:
             l.join(10)
+        preterlasitaj = 0
         for e in atendantaj:
-            e.stato = "ne farita"
+            if ero_prokrastita_pro_malmarko(e):
+                e.stato = "preterlasita (malmarkita)"
+                preterlasitaj += 1
+                self.protokolo("[%s] preterlasita (malmarkita)" % e.nomo)
+            else:
+                e.stato = "ne farita"
             self.sciigi(e)
+        fini_markojn_de_laboro(self.eroj)
         faritaj = sum(1 for e in self.eroj if e.stato.startswith("farita"))
         eraroj = sum(1 for e in self.eroj if e.stato == "ERARO")
         self.protokolo(self.stata_linio(fina=True), kruda=True)
@@ -1453,6 +1529,8 @@ class Planilo(threading.Thread):
         else:
             resumo = "FINITA: %d PDF faritaj, %d fiaskoj, en %s" % (
                 faritaj, eraroj, daŭro_teksto(time.time() - self.komenco))
+        if preterlasitaj:
+            resumo += " · %d preterlasitaj (malmarkitaj)" % preterlasitaj
         self.protokolo(resumo, kruda=True)
         self.fine(faritaj, eraroj, self.haltigi_peto, resumo)
 
@@ -2003,9 +2081,26 @@ class Reduktisto(threading.Thread):
                            "originaloj → %s/) ====" % (len(self.eroj), ORIGINALOJ_SUBDOSIERUJO))
         preterlasitaj = 0
 
-        for ero in self.eroj:
+        atendantaj = list(self.eroj)
+        malmarkitaj_ekde = None
+        while atendantaj:
             if self._haltigi:
                 break
+            indekso = next((i for i, e in enumerate(atendantaj)
+                            if not ero_prokrastita_pro_malmarko(e)), None)
+            if indekso is None:
+                # ĉiuj restantaj estas malmarkitaj: atendu remarkon iom da tempo
+                if malmarkitaj_ekde is None:
+                    malmarkitaj_ekde = time.time()
+                    self.protokolo("Ĉiuj restantaj eroj estas malmarkitaj; se neniu estos "
+                                   "remarkita post %d s, la reduktado finiĝos." % ATENDO_REMARKO,
+                                   kruda=True)
+                elif time.time() - malmarkitaj_ekde >= ATENDO_REMARKO:
+                    break
+                time.sleep(0.5)
+                continue
+            malmarkitaj_ekde = None
+            ero = atendantaj.pop(indekso)
             ero.bajtoj_antaŭ = kalkuli_bajtojn_antaŭ(ero)
             ero.bajtoj_post = None
             if ero.speco == "pdf":
@@ -2108,6 +2203,15 @@ class Reduktisto(threading.Thread):
                        ero_nova / (1024.0 * 1024.0), sxpar_ero)
                 )
 
+        malmarkitaj = 0
+        for e in atendantaj:
+            if ero_prokrastita_pro_malmarko(e):
+                e.stato = "preterlasita (malmarkita)"
+                malmarkitaj += 1
+                self.protokolo("[%s] preterlasita (malmarkita)" % e.nomo)
+                self.sciigi(e)
+        fini_markojn_de_laboro(self.eroj)
+
         sxpar_tuta = 100.0 * (1.0 - tuta_nova / float(tuta_orig)) if tuta_orig else 0.0
         if any(e.speco == "pdf" for e in self.eroj) and not any(e.speco != "pdf" for e in self.eroj):
             resumo = ("Reduktado %s en %s: %d paĝoj (%d PDF), rastrumitaj %.2f → reduktitaj %.2f MB "
@@ -2125,6 +2229,8 @@ class Reduktisto(threading.Thread):
                          faritaj_bildoj, faritaj_eroj,
                          tuta_orig / (1024.0 * 1024.0), tuta_nova / (1024.0 * 1024.0),
                          sxpar_tuta, preterlasitaj, eraroj))
+        if malmarkitaj:
+            resumo += " · %d preterlasitaj (malmarkitaj)" % malmarkitaj
         mb = resumo_mb(self.eroj)
         if mb:
             resumo += " · " + mb
