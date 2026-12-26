@@ -1,0 +1,1101 @@
+# -*- coding: utf-8 -*-
+"""Kerno de Tekstrekonilo: analizo de PDF-oj, lingvo-detektado, OCR-laboroj
+kaj la planilo, kiu reguligas la paralelecon laŭ la CPU-uzo.
+
+Neniu dependo de Tk ĉi tie, por ke ĉio estu testebla sen fenestro.
+Kongrua kun Python 3.8.
+"""
+import collections
+import datetime
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+# ---------------------------------------------------------------------------
+# Konstantoj kaj iloj
+# ---------------------------------------------------------------------------
+
+APP_DOSIERUJO = os.path.dirname(os.path.abspath(__file__))
+VENV_BIN = "/home/kapis/.pyenv/versions/bitarkivo/bin"
+VERAPDF = "/home/kapis/programas/verapdf/verapdf"
+KROMAĴO = os.path.join(APP_DOSIERUJO, "ocrmypdf_progreso.py")
+MRC_SKRIPTO = os.path.join(APP_DOSIERUJO, "mrc_pdfa.py")
+SONO_FINO = "/usr/share/sounds/freedesktop/stereo/complete.oga"
+
+BILDAJ_SUFIKSOJ = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".ppm", ".pgm",
+                   ".pbm", ".bmp", ".jp2", ".webp")
+PRETERLASATAJ_DOSIERUJOJ = {"ocred", "konvertita", "__pycache__", "pdfa",
+                            "escaneos"}
+ELIGA_SUBDOSIERUJO = "_pdfa"          # laŭ la gvidilo: labor-PDF/A en TODO/<Gazeto>/_pdfa/
+PROTOKOLA_NOMO = "_progreso.log"      # laŭ la gvidilo §0.1 (tail -f)
+DEFAŬLTAJ_LINGVOJ = "epo"             # laŭ la gvidilo: Tesseract «epo» defaŭlte
+NPROC = os.cpu_count() or 1
+
+
+def trovi_programon(nomo, preferataj=()):
+    """Redonas la absolutan vojon de programo (preferante la donitajn vojojn)."""
+    for vojo in preferataj:
+        if os.path.isfile(vojo) and os.access(vojo, os.X_OK):
+            return vojo
+    return shutil.which(nomo)
+
+
+OCRMYPDF = trovi_programon("ocrmypdf", [VENV_BIN + "/ocrmypdf"])
+IMG2PDF = trovi_programon("img2pdf", [VENV_BIN + "/img2pdf"])
+VENV_PITONO = trovi_programon("python3", [VENV_BIN + "/python"])
+TESSERACT = trovi_programon("tesseract")
+GS = trovi_programon("gs")
+
+
+def ruli(argumentoj, tempolimo=120, enigo=None):
+    """Rulas komandon kaj redonas (elirkodo, stdout, stderr)."""
+    try:
+        r = subprocess.run(argumentoj, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True,
+                           errors="replace", timeout=tempolimo, input=enigo)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return -1, "", "tempolimo superita"
+    except OSError as e:
+        return -1, "", str(e)
+
+
+def natura_ŝlosilo(teksto):
+    """Ordiga ŝlosilo «natura»: p2 < p10."""
+    return [int(p) if p.isdigit() else p.lower()
+            for p in re.split(r"(\d+)", teksto)]
+
+
+def nun_hhmm():
+    return datetime.datetime.now().strftime("%H:%M")
+
+
+def daŭro_teksto(sekundoj):
+    sekundoj = max(0, int(sekundoj))
+    h, resto = divmod(sekundoj, 3600)
+    return "%dh%02dm" % (h, resto // 60)
+
+
+def teksta_breto(frakcio, larĝo=20):
+    frakcio = min(1.0, max(0.0, frakcio))
+    plenaj = int(round(frakcio * larĝo))
+    return "█" * plenaj + "·" * (larĝo - plenaj)
+
+
+def libera_spaco_gb(vojo):
+    try:
+        while vojo and not os.path.exists(vojo):
+            vojo = os.path.dirname(vojo)
+        return shutil.disk_usage(vojo or "/").free / 1e9
+    except OSError:
+        return float("nan")
+
+
+# ---------------------------------------------------------------------------
+# Versioj kaj instalitaj lingvoj
+# ---------------------------------------------------------------------------
+
+_versioj = {}
+
+
+def versio(programo):
+    """Mallonga versio de ilo (kaŝmemorita)."""
+    if programo in _versioj:
+        return _versioj[programo]
+    teksto = "?"
+    if programo == "tesseract" and TESSERACT:
+        _, el, er = ruli([TESSERACT, "--version"], 20)
+        m = re.search(r"tesseract\s+v?([\d.]+)", el + er)
+        teksto = m.group(1) if m else "?"
+    elif programo == "ocrmypdf" and OCRMYPDF:
+        _, el, er = ruli([OCRMYPDF, "--version"], 60)
+        teksto = (el or er).strip().splitlines()[0] if (el or er).strip() else "?"
+    elif programo == "gs" and GS:
+        _, el, _ = ruli([GS, "--version"], 20)
+        teksto = el.strip() or "?"
+    _versioj[programo] = teksto
+    return teksto
+
+
+def gs_havas_tekstan_cimon():
+    """Ghostscript 10.0.0–10.02.0 koruptas PDF-ojn kun ekzistanta teksto
+    (ocrmypdf rifuzas --skip-text + PDF/A kun ĝi)."""
+    try:
+        partoj = [int(x) for x in versio("gs").split(".")[:3]]
+        while len(partoj) < 3:
+            partoj.append(0)
+        return (10, 0, 0) <= tuple(partoj) < (10, 2, 1)
+    except ValueError:
+        return False
+
+
+_lingvoj_kaŝmemoro = None
+_lingvoj_kaŝmemoro_tempo = 0.0
+LINGVOJ_KAŜMEMORO_SEKUNDOJ = 3.0   # mallonga kaŝmemoro; neniam «nur je la lanĉo»
+
+
+def instalitaj_lingvoj(refreŝigi=False):
+    """Redonas (aro de instalitaj lingvoj de tesseract, tessdata-dosierujo).
+
+    Rulas «tesseract --list-langs» denove, se la kaŝmemoro estas pli olda ol
+    LINGVOJ_KAŜMEMORO_SEKUNDOJ (aŭ se refreŝigi=True). Tiel lingvoj instalitaj
+    dum Tekstrekonilo estas malfermita estas rekonataj sen rekomenci ĝin.
+    """
+    global _lingvoj_kaŝmemoro, _lingvoj_kaŝmemoro_tempo
+    if (not refreŝigi and _lingvoj_kaŝmemoro is not None
+            and time.monotonic() - _lingvoj_kaŝmemoro_tempo < LINGVOJ_KAŜMEMORO_SEKUNDOJ):
+        return _lingvoj_kaŝmemoro
+    lingvoj, dosierujo = set(), "/usr/share/tesseract-ocr/5/tessdata"
+    if TESSERACT:
+        _, el, er = ruli([TESSERACT, "--list-langs"], 20)
+        linioj = (el + er).splitlines()
+        for linio in linioj:
+            m = re.search(r'"(.+?)"', linio)
+            if m:
+                dosierujo = m.group(1).rstrip("/")
+            elif linio.strip() and " " not in linio.strip():
+                lingvoj.add(linio.strip())
+    if lingvoj or _lingvoj_kaŝmemoro is None:
+        _lingvoj_kaŝmemoro = (lingvoj, dosierujo)
+        _lingvoj_kaŝmemoro_tempo = time.monotonic()
+    else:
+        # tesseract malsukcesis/tempolimiĝis: konservu la antaŭan liston
+        _lingvoj_kaŝmemoro_tempo = time.monotonic()
+    return _lingvoj_kaŝmemoro
+
+
+def normigi_lingvojn(teksto):
+    """«fra, eng» -> «epo+fra+eng»; Esperanto ĉiam ĉeestas kaj unua."""
+    kodoj = [k for k in re.split(r"[+,;\s]+", teksto or "") if k]
+    rezulto = ["epo"]
+    for k in kodoj:
+        if k not in rezulto:
+            rezulto.append(k)
+    return "+".join(rezulto)
+
+
+def mankantaj_lingvoj(lingvoj_teksto):
+    instalitaj, _ = instalitaj_lingvoj()
+    return [k for k in lingvoj_teksto.split("+") if k and k not in instalitaj]
+
+
+def instal_instrukcioj(kodoj):
+    """Teksto, kiu klarigas kiel instali mankantajn lingvojn de tesseract."""
+    _, dosierujo = instalitaj_lingvoj()
+    pakoj = " ".join("tesseract-ocr-" + k.replace("_", "-").lower() for k in kodoj)
+    linioj = [
+        "Tesseract ne havas jenajn lingvojn: " + ", ".join(kodoj),
+        "",
+        "Plej simple (pakoj de Ubuntu/Mint, la PPA de tesseract 5 jam estas aktiva):",
+        "    sudo apt install " + pakoj,
+        "",
+        "Aŭ elŝutu la plej bonan modelon (tessdata_best) rekte en la tessdata-dosierujon:",
+    ]
+    for k in kodoj:
+        linioj.append("    sudo wget -O %s/%s.traineddata "
+                      "https://github.com/tesseract-ocr/tessdata_best/raw/main/%s.traineddata"
+                      % (dosierujo, k, k))
+    linioj += ["", "Post la instalo ne necesas rekomenci Tekstrekonilon:",
+               "premu «Rekontroli», kaj se ĉiuj lingvoj jam estas instalitaj,",
+               "ĝi daŭrigos (kontrolu permane per: tesseract --list-langs)."]
+    return "\n".join(linioj)
+
+
+# ---------------------------------------------------------------------------
+# Eroj kaj ilia analizo
+# ---------------------------------------------------------------------------
+
+class Ero:
+    """Unu ero de la listo: PDF-dosiero aŭ dosierujo kun skanitaj bildoj."""
+
+    def __init__(self, vojo, speco):
+        self.vojo = vojo
+        self.speco = speco              # "pdf" aŭ "bildoj"
+        self.nomo = os.path.basename(vojo.rstrip("/"))
+        self.markita = True
+        self.lingvoj = None             # propraj lingvoj (None = la ĝeneralaj)
+        self.paĝoj = 0
+        self.bildoj = 0
+        self.ppi = None
+        self.havas_tekston = False
+        self.ĉu_ocr = False
+        self.ocr_ilo = ""
+        self.ocr_dato = ""
+        self.klaso = ""                 # skanaĵo / ocr / teksta / bildoj / malplena
+        self.bildaj_dosieroj = []
+        self.eligo = None
+        self.eligo_dato = ""
+        self.stato = "analizota"
+        self.progreso = 0.0
+        self.farita_paĝoj = 0
+        self.eraro = ""
+        self.pdfa = ""
+        self.iid = None
+
+    # Tekstoj por la kolumnoj de la listo
+    def teksto_bildoj(self):
+        if self.speco == "bildoj":
+            return "jes (%d bildoj)" % self.bildoj
+        if not self.bildoj:
+            return "ne"
+        if self.ppi:
+            return "jes (%d, %s ppi)" % (self.bildoj, self.ppi)
+        return "jes (%d)" % self.bildoj
+
+    def teksto_ocr(self):
+        if self.klaso == "teksta":
+            return "teksta PDF, ne bezonas OCR"
+        if self.ĉu_ocr:
+            t = "jes"
+            if self.ocr_dato:
+                t += ", " + self.ocr_dato
+            if self.ocr_ilo:
+                t += " (" + self.ocr_ilo + ")"
+            return t
+        if self.havas_tekston:
+            return "havas tekston (ne OCR)"
+        return "ne"
+
+
+def kalkuli_eligon(ero, eliga_dosierujo):
+    nomo = ero.nomo
+    if ero.speco == "pdf":
+        nomo = os.path.splitext(nomo)[0]
+    return os.path.join(eliga_dosierujo, nomo + ".pdf")
+
+
+def analizi_pdf(ero):
+    """Plenigas la informojn de PDF-ero per poppler-iloj."""
+    vojo = ero.vojo
+    _, el, _ = ruli(["pdfinfo", "-isodates", vojo], 60)
+    info = {}
+    for linio in el.splitlines():
+        ŝlosilo, _, valoro = linio.partition(":")
+        info[ŝlosilo.strip()] = valoro.strip()
+    try:
+        ero.paĝoj = int(info.get("Pages", "0") or 0)
+    except ValueError:
+        ero.paĝoj = 0
+    produktilo = info.get("Producer", "") + " " + info.get("Creator", "")
+    lasta = max(1, min(ero.paĝoj or 30, 30))
+
+    # Bildoj (pdfimages -list): nur la unuaj 30 paĝoj, por rapideco
+    _, el, _ = ruli(["pdfimages", "-list", "-l", str(lasta), vojo], 180)
+    bildoj, ppioj = 0, []
+    for linio in el.splitlines()[2:]:
+        kampoj = linio.split()
+        if len(kampoj) >= 14 and kampoj[2] == "image":
+            bildoj += 1
+            try:
+                ppioj.append(int(kampoj[12]))
+            except ValueError:
+                pass
+    ero.bildoj = bildoj
+    if ppioj:
+        ppioj.sort()
+        ero.ppi = ppioj[len(ppioj) // 2]
+
+    # Tiparoj: GlyphLessFont = nevidebla OCR-tavolo de tesseract/ocrmypdf
+    _, tiparoj, _ = ruli(["pdffonts", "-l", str(lasta), vojo], 60)
+
+    # Teksto en kelkaj specimenaj paĝoj
+    specimenoj = sorted({1, max(1, ero.paĝoj // 2), max(1, ero.paĝoj)})
+    signoj = 0
+    for p in specimenoj:
+        _, t, _ = ruli(["pdftotext", "-f", str(p), "-l", str(p), vojo, "-"], 60)
+        signoj += sum(1 for c in t if c.isalnum())
+    ero.havas_tekston = signoj / float(len(specimenoj)) >= 25
+
+    ocr_ilo = ""
+    if "GlyphLessFont" in tiparoj:
+        ocr_ilo = "tesseract"
+    m = re.search(r"ocrmypdf|tesseract|abbyy|finereader|omnipage|readiris|"
+                  r"paper capture|kofax|nuance", produktilo, re.I)
+    if m:
+        ocr_ilo = m.group(0)
+    if ero.havas_tekston and not ocr_ilo and bildoj and bildoj >= 0.8 * lasta:
+        ocr_ilo = "nekonata ilo"     # teksto super skanaĵoj = iu OCR
+    # Teksta PDF sen bildoj, nur trapasinta ocrmypdf (--skip-text), ne estas «OCR»
+    ero.ĉu_ocr = (bool(ocr_ilo) and ero.havas_tekston
+                  and (bildoj > 0 or "GlyphLessFont" in tiparoj))
+    ero.ocr_ilo = ocr_ilo if ero.ĉu_ocr else ""
+    if ero.ĉu_ocr:
+        dato = info.get("ModDate") or info.get("CreationDate") or ""
+        ero.ocr_dato = dato[:10]
+
+    if bildoj and not ero.havas_tekston:
+        ero.klaso = "skanaĵo"
+    elif ero.ĉu_ocr:
+        ero.klaso = "ocr"
+    elif ero.havas_tekston and not bildoj:
+        ero.klaso = "teksta"
+    elif ero.havas_tekston:
+        ero.klaso = "teksto+bildoj"
+    else:
+        ero.klaso = "malplena"
+    # Defaŭlte markitaj: nur tiuj sen teksta tavolo
+    ero.markita = ero.klaso in ("skanaĵo", "malplena")
+
+
+def analizi_bildojn(ero):
+    dosieroj = [os.path.join(ero.vojo, d) for d in os.listdir(ero.vojo)
+                if d.lower().endswith(BILDAJ_SUFIKSOJ)
+                and os.path.isfile(os.path.join(ero.vojo, d))]
+    dosieroj.sort(key=lambda v: natura_ŝlosilo(os.path.basename(v)))
+    ero.bildaj_dosieroj = dosieroj
+    ero.bildoj = ero.paĝoj = len(dosieroj)
+    ero.klaso = "bildoj"
+    ero.markita = True
+
+
+def analizi(ero, eliga_dosierujo):
+    try:
+        if ero.speco == "pdf":
+            analizi_pdf(ero)
+        else:
+            analizi_bildojn(ero)
+    except Exception as e:      # ne lasu unu malbonan dosieron haltigi ĉion
+        ero.eraro = "analizo: %s" % e
+    ero.eligo = kalkuli_eligon(ero, eliga_dosierujo)
+    if os.path.exists(ero.eligo) and os.path.abspath(ero.eligo) != os.path.abspath(ero.vojo):
+        ero.eligo_dato = datetime.datetime.fromtimestamp(
+            os.path.getmtime(ero.eligo)).strftime("%Y-%m-%d %H:%M")
+        ero.markita = False
+        ero.stato = "eligo jam ekzistas (%s)" % ero.eligo_dato
+    else:
+        ero.stato = "atendas" if ero.markita else "ne markita"
+
+
+def serĉi_erojn(radiko):
+    """Trovas la erojn sub dosierujo: ĉiu PDF, kaj ĉiu dosierujo kun bildoj."""
+    eroj = []
+    for dosierujo, subdosierujoj, dosieroj in os.walk(radiko):
+        subdosierujoj[:] = sorted(
+            [d for d in subdosierujoj
+             if not d.startswith((".", "_")) and not d.endswith(".borrar")
+             and d not in PRETERLASATAJ_DOSIERUJOJ],
+            key=natura_ŝlosilo)
+        dosieroj.sort(key=natura_ŝlosilo)
+        if any(d.lower().endswith(BILDAJ_SUFIKSOJ) for d in dosieroj):
+            eroj.append(Ero(dosierujo, "bildoj"))
+        for d in dosieroj:
+            if d.lower().endswith(".pdf"):
+                eroj.append(Ero(os.path.join(dosierujo, d), "pdf"))
+    # PDF-oj kun la sama nomo en malsamaj subdosierujoj: aldonu la gepatron
+    nomoj = collections.Counter(os.path.splitext(e.nomo)[0] for e in eroj)
+    for e in eroj:
+        if nomoj[os.path.splitext(e.nomo)[0]] > 1 and e.speco == "pdf":
+            e.nomo = os.path.basename(os.path.dirname(e.vojo)) + "_" + e.nomo
+    return eroj
+
+
+# ---------------------------------------------------------------------------
+# Aŭtodetekto de lingvoj
+# ---------------------------------------------------------------------------
+
+HALTVORTOJ = {
+    "epo": "kaj estas la de en al por kun ne ke mi vi li ŝi ni ili ĝi tiu tio kiu kio "
+           "kiel sed aŭ pri el se ankaŭ nur jam tre estis estos sur sub inter dum post "
+           "antaŭ ĉe ĉi ĉu da ol oni pli plej unu ties kies ĉiuj ĉio iu io nenio tiam "
+           "kiam nun tamen do ja eĉ ĝis per pro sen laŭ krom jen jes ankoraŭ esperanto "
+           "estu povas devas tiel ĉar",
+    "eng": "the and of to in is that for it with as was on be by this are from at or "
+           "have not which his her they you we",
+    "fra": "le les des du et est une un que qui dans pour pas sur au aux ce cette sont "
+           "avec il elle nous vous mais été par",
+    "spa": "el los las del y es una un que en por con no se su para al lo como más pero "
+           "sus fue son está muy también",
+    "por": "o os as do da dos das e é um uma que em no na nos para com não se por mais "
+           "como ao foi são também",
+    "deu": "der die das und ist nicht ein eine zu den von mit sich des auf für im dem "
+           "auch es an werden aus er sie",
+    "ita": "il lo gli della di e è che per non un una del le dei nel alla sono con anche "
+           "più si",
+    "nld": "de het een en van is dat niet op te zijn voor met die aan er maar ook als bij",
+    "ces": "a je se na v že to s z do o jako pro ale jsou by k od jeho které tak",
+    "pol": "i w z na się że nie do to jest jak o po a od przez dla jego ale są",
+    "hun": "a az és hogy nem is egy meg van de ez már csak volt mint",
+    "swe": "och att det som en på är för med av till den inte har om ett jag",
+    "cat": "el la els les i de que és amb per una un als no del ho",
+}
+HALTVORTOJ = {k: set(v.split()) for k, v in HALTVORTOJ.items()}
+EPO_UNIKAJ = {"kaj", "estas", "ankaŭ", "ĉe", "ĉi", "ĉu", "kiu", "kio", "kiel", "tiu",
+              "tio", "estis", "estos", "ŝi", "ĝi", "aŭ", "laŭ", "ili", "ankoraŭ", "ĉar",
+              "eĉ", "ĝis", "tiel", "povas", "devas", "oni", "kiam", "tiam"}
+EPO_FINAĴOJ = ("oj", "ojn", "aj", "ajn", "on", "an", "as", "is", "os", "us", "iĝis",
+               "igis", "anta", "inta")
+
+ISO_AL_TESSERACT = {
+    "en": "eng", "fr": "fra", "es": "spa", "pt": "por", "de": "deu", "it": "ita",
+    "nl": "nld", "cs": "ces", "pl": "pol", "hu": "hun", "sv": "swe", "da": "dan",
+    "no": "nor", "fi": "fin", "ca": "cat", "ro": "ron", "hr": "hrv", "sk": "slk",
+    "sl": "slv", "lt": "lit", "lv": "lav", "et": "est", "tr": "tur", "ru": "rus",
+    "uk": "ukr", "bg": "bul", "el": "ell", "ja": "jpn", "zh-cn": "chi_sim",
+    "zh-tw": "chi_tra", "ko": "kor", "ar": "ara", "he": "heb", "id": "ind",
+    "vi": "vie", "af": "afr", "sq": "sqi", "cy": "cym", "mk": "mkd", "fa": "fas",
+    "hi": "hin", "th": "tha", "sw": "swa", "tl": "tgl", "so": "som",
+}
+SKRIBO_AL_LINGVO = {
+    "Cyrillic": "rus", "Greek": "ell", "Han": "chi_sim", "Japanese": "jpn",
+    "Hangul": "kor", "Arabic": "ara", "Hebrew": "heb", "Devanagari": "hin",
+    "Thai": "tha", "Georgian": "kat", "Armenian": "hye",
+}
+
+try:
+    import langdetect            # se disponebla (ĉe Kapis: jes, en la sistema Python)
+    langdetect.DetectorFactory.seed = 0
+except Exception:                # pragma: ne nepre
+    langdetect = None
+
+
+def _vortoj(teksto):
+    return re.findall(r"[^\W\d_]+", teksto.lower())
+
+
+def klasigi_pecon(vortoj, teksto=""):
+    """Redonas la tesseract-kodon de la plej verŝajna lingvo de teksteropeco."""
+    if len(vortoj) < 5:
+        return None
+    poentoj = {}
+    for lingvo, aro in HALTVORTOJ.items():
+        poentoj[lingvo] = sum(1 for v in vortoj if v in aro)
+    poentoj["epo"] += (sum(2 for v in vortoj if v in EPO_UNIKAJ)
+                       + 0.5 * sum(1 for v in vortoj if len(v) > 3 and v.endswith(EPO_FINAĴOJ))
+                       + 2 * sum(1 for c in teksto if c in "ĉĝĥĵŝŭĈĜĤĴŜŬ"))
+    plej = max(poentoj, key=poentoj.get)
+    if plej == "epo" and poentoj["epo"] >= 0.25 * len(vortoj):
+        return "epo"
+    if langdetect is not None:
+        try:
+            for kandidato in langdetect.detect_langs(teksto or " ".join(vortoj)):
+                if kandidato.prob >= 0.7:
+                    kodo = ISO_AL_TESSERACT.get(kandidato.lang)
+                    if kodo and not (kodo != "epo" and poentoj["epo"] >= 0.4 * len(vortoj)):
+                        return kodo
+                break
+        except Exception:
+            pass
+    if poentoj[plej] >= 2:
+        return plej
+    return None
+
+
+def detekti_lingvojn_el_teksto(teksto):
+    """Redonas {lingvo: nombro_de_vortoj} laŭ pecoj de ~40 vortoj."""
+    kalkulo = collections.Counter()
+    peco = []
+    for linio in teksto.splitlines() + [""]:
+        if linio.strip():
+            peco.append(linio)
+        if (not linio.strip() and peco) or len(" ".join(peco).split()) >= 40:
+            pecteksto = " ".join(peco)
+            vortoj = _vortoj(pecteksto)
+            lingvo = klasigi_pecon(vortoj, pecteksto)
+            if lingvo:
+                kalkulo[lingvo] += len(vortoj)
+            peco = []
+    return kalkulo
+
+
+def mezaj_paĝoj(ero, nombro=3):
+    n = ero.paĝoj or 1
+    komenco = max(1, (n - nombro) // 2 + 1)
+    return list(range(komenco, min(n, komenco + nombro - 1) + 1))
+
+
+def aŭtodetekti_lingvojn(ero, protokolo=None):
+    """OCR de 3 mezaj paĝoj (150 dpi) kaj detekto de la lingvoj.
+
+    Redonas (trovitaj_instalitaj, mankantaj, detaloj).  Esperanto ĉiam
+    estas en la rezulto, eĉ se ne detektita."""
+    instalitaj, _ = instalitaj_lingvoj()
+    provaj = ["epo"] + sorted(l for l in instalitaj if l not in ("epo", "osd"))[:7]
+    provaj_teksto = "+".join(l for l in provaj if l in instalitaj) or "epo"
+    tmp = tempfile.mkdtemp(prefix="tekstrekonilo_detekto_")
+    teksto, skriboj = "", collections.Counter()
+    try:
+        bildoj = []
+        if ero.speco == "bildoj":
+            if not ero.bildaj_dosieroj:
+                analizi_bildojn(ero)
+            n = len(ero.bildaj_dosieroj)
+            komenco = max(0, (n - 3) // 2)
+            bildoj = ero.bildaj_dosieroj[komenco:komenco + 3]
+        else:
+            if not ero.paĝoj:
+                analizi_pdf(ero)
+            for p in mezaj_paĝoj(ero):
+                prefikso = os.path.join(tmp, "p%04d" % p)
+                ruli(["pdftoppm", "-r", "150", "-gray", "-png", "-f", str(p), "-l", str(p),
+                      "-singlefile", ero.vojo, prefikso], 120)
+                if os.path.exists(prefikso + ".png"):
+                    bildoj.append(prefikso + ".png")
+        for bildo in bildoj:
+            if "osd" in instalitaj:
+                _, el, er = ruli([TESSERACT, bildo, "stdout", "--psm", "0"], 120)
+                m = re.search(r"Script:\s*(\w+)", el + er)
+                k = re.search(r"Script confidence:\s*([\d.]+)", el + er)
+                if m and (not k or float(k.group(1)) >= 1.0):
+                    skriboj[m.group(1)] += 1
+            _, el, _ = ruli([TESSERACT, bildo, "stdout", "-l", provaj_teksto, "--psm", "3"],
+                            300)
+            teksto += el + "\n\n"
+            if protokolo:
+                protokolo("[%s] aŭtodetekto: OCR de %s (%d signoj)"
+                          % (ero.nomo, os.path.basename(bildo), len(el)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    kalkulo = detekti_lingvojn_el_teksto(teksto)
+    sumo = float(sum(kalkulo.values())) or 1.0
+    trovitaj = []
+    for lingvo, n in kalkulo.most_common():
+        if n / sumo >= 0.10 or (n / sumo >= 0.05 and n >= 40):
+            trovitaj.append(lingvo)
+    for skribo, n in skriboj.items():
+        lingvo = SKRIBO_AL_LINGVO.get(skribo)
+        if lingvo and lingvo not in trovitaj:
+            trovitaj.append(lingvo)
+    rezulto = ["epo"] + [l for l in trovitaj if l != "epo"]
+    instalitaj_rez = [l for l in rezulto if l in instalitaj]
+    mankantaj = [l for l in rezulto if l not in instalitaj]
+    detaloj = ", ".join("%s %d%%" % (l, round(100 * n / sumo)) for l, n in kalkulo.most_common())
+    if skriboj:
+        detaloj += " · skriboj: " + ", ".join(skriboj)
+    return instalitaj_rez, mankantaj, detaloj or "neniu teksto rekonita"
+
+
+# ---------------------------------------------------------------------------
+# CPU-mezurilo
+# ---------------------------------------------------------------------------
+
+class CpuMezurilo:
+    """Mezuras la tutan CPU-uzon el /proc/stat (kiel top/mpstat)."""
+
+    def __init__(self):
+        self.antaŭa = self._legi()
+
+    @staticmethod
+    def _legi():
+        with open("/proc/stat") as f:
+            valoroj = [int(x) for x in f.readline().split()[1:]]
+        senokupa = valoroj[3] + (valoroj[4] if len(valoroj) > 4 else 0)
+        return senokupa, sum(valoroj[:8])
+
+    def mezuri(self):
+        senokupa, tuta = self._legi()
+        ds, dt = senokupa - self.antaŭa[0], tuta - self.antaŭa[1]
+        self.antaŭa = (senokupa, tuta)
+        return 0.0 if dt <= 0 else 100.0 * (1.0 - ds / float(dt))
+
+
+# ---------------------------------------------------------------------------
+# OCR-laboro de unu ero
+# ---------------------------------------------------------------------------
+
+METADATUMA_SKRIPTO = r'''
+# Aldonas ba:ocrRecepto al la XMP kaj deklaras la skemon «ba» kiel
+# PDF/A-etendan skemon (alie veraPDF malakceptas, ISO 19005-2 §6.6.2.3.1).
+import sys, pikepdf
+from xml.sax.saxutils import escape
+vojo, recepto = sys.argv[1], sys.argv[2]
+BA = "https://bitarkivo.org/ns/pdfmeta/1.0/"
+ETENDO = (
+    '<rdf:Description rdf:about="" '
+    'xmlns:pdfaExtension="http://www.aiim.org/pdfa/ns/extension/" '
+    'xmlns:pdfaSchema="http://www.aiim.org/pdfa/ns/schema#" '
+    'xmlns:pdfaProperty="http://www.aiim.org/pdfa/ns/property#">'
+    '<pdfaExtension:schemas><rdf:Bag><rdf:li rdf:parseType="Resource">'
+    '<pdfaSchema:schema>BitArkivo PDF-metadatumoj</pdfaSchema:schema>'
+    '<pdfaSchema:namespaceURI>' + BA + '</pdfaSchema:namespaceURI>'
+    '<pdfaSchema:prefix>ba</pdfaSchema:prefix>'
+    '<pdfaSchema:property><rdf:Seq><rdf:li rdf:parseType="Resource">'
+    '<pdfaProperty:name>ocrRecepto</pdfaProperty:name>'
+    '<pdfaProperty:valueType>Text</pdfaProperty:valueType>'
+    '<pdfaProperty:category>external</pdfaProperty:category>'
+    '<pdfaProperty:description>OCR-recepto (motoro, lingvoj, versioj)</pdfaProperty:description>'
+    '</rdf:li></rdf:Seq></pdfaSchema:property>'
+    '</rdf:li></rdf:Bag></pdfaExtension:schemas></rdf:Description>')
+with pikepdf.open(vojo, allow_overwriting_input=True) as pdf:
+    meta = pdf.Root.get("/Metadata")
+    if meta is None:
+        sys.exit("sen XMP")
+    xmp = meta.read_bytes().decode("utf-8")
+    if "ocrRecepto" in xmp:
+        sys.exit(0)
+    if "pdfaExtension:schemas" in xmp or "</rdf:RDF>" not in xmp:
+        sys.exit("XMP jam havas etendajn skemojn; ba:ocrRecepto ne aldonita")
+    aldono = (ETENDO + '<rdf:Description rdf:about="" xmlns:ba="' + BA + '">'
+              '<ba:ocrRecepto>' + escape(recepto) + '</ba:ocrRecepto></rdf:Description>')
+    xmp = xmp.replace("</rdf:RDF>", aldono + "</rdf:RDF>", 1)
+    meta.write(xmp.encode("utf-8"))
+    pdf.save(vojo)
+'''
+
+
+class Laboro(threading.Thread):
+    """Rulas ocrmypdf por unu ero en propra procezgrupo (paŭzebla)."""
+
+    def __init__(self, ero, lingvoj, taskoj, opcioj, protokolo, sciigi):
+        threading.Thread.__init__(self, daemon=True)
+        self.ero = ero
+        self.lingvoj = lingvoj
+        self.taskoj = taskoj
+        self.opcioj = opcioj          # dict: force OCR, veraPDF, MRC
+        self.protokolo = protokolo
+        self.sciigi = sciigi          # funkcio(ero) por ĝisdatigi la fenestron
+        self.procezo = None
+        self.paŭzita = False
+        self.haltigita = False
+        self.fazo = ""
+        self.komenco = time.time()
+
+    # --- regado de la procezo -------------------------------------------
+    def _signalo(self, sig):
+        p = self.procezo
+        if p is not None and p.poll() is None:
+            try:
+                os.killpg(p.pid, sig)
+            except OSError:
+                pass
+
+    def paŭzi(self):
+        if not self.paŭzita:
+            self.paŭzita = True
+            self._signalo(signal.SIGSTOP)
+            self.ero.stato = "paŭzita (CPU)"
+            self.protokolo("[%s] paŭzita por ne superi la CPU-celon" % self.ero.nomo)
+            self.sciigi(self.ero)
+
+    def daŭrigi(self):
+        if self.paŭzita:
+            self.paŭzita = False
+            self._signalo(signal.SIGCONT)
+            self.ero.stato = "laboras (%d kernoj)" % self.taskoj
+            self.protokolo("[%s] daŭrigita" % self.ero.nomo)
+            self.sciigi(self.ero)
+
+    def haltigi(self):
+        self.haltigita = True
+        self._signalo(signal.SIGCONT)
+        self._signalo(signal.SIGTERM)
+
+    # --- la laboro --------------------------------------------------------
+    def run(self):
+        ero = self.ero
+        tmp = tempfile.mkdtemp(prefix="tekstrekonilo_")
+        try:
+            self._fari(tmp)
+        except Exception as e:
+            ero.stato = "ERARO"
+            ero.eraro = str(e)
+            self.protokolo("[%s] ERARO: %s" % (ero.nomo, e))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.sciigi(ero)
+
+    def _komando(self, enigo, eligo, reĝimo):
+        k = ["nice", "-n", "10", OCRMYPDF, "-l", self.lingvoj,
+             "--jobs", str(self.taskoj), "--optimize", "0",
+             "--tesseract-pagesegmode", "3", "--tesseract-timeout", "3600",
+             "--plugin", KROMAĴO]
+        if reĝimo == "force":
+            k += ["--force-ocr", "--output-type", "pdfa-2"]
+        elif reĝimo == "skip":
+            # Ghostscript 10.0.0–10.02.0 + ekzistanta teksto + PDF/A = koruptado
+            k += ["--skip-text", "--output-type",
+                  "auto" if gs_havas_tekstan_cimon() else "pdfa-2"]
+        else:
+            k += ["--output-type", "pdfa-2"]
+        return k + [enigo, eligo]
+
+    def _apliki_mrc(self, tmp, provizora):
+        """Replace the OCR PDF with an MRC-layered PDF/A when pages have scans.
+
+        Returns True if MRC was applied. On skip (no images) the OCR PDF stays.
+        """
+        ero = self.ero
+        if not VENV_PITONO or not os.path.isfile(MRC_SKRIPTO):
+            raise RuntimeError("MRC-ilo ne trovita (mrc_pdfa.py / venv Python)")
+        mrc_eligo = os.path.join(tmp, "mrc.pdf")
+        self.protokolo("[%s] MRC: kunpremo per tavoloj (ne plata bildo)" % ero.nomo)
+        ero.stato = "MRC"
+        self.sciigi(ero)
+        self.procezo = subprocess.Popen(
+            [VENV_PITONO, MRC_SKRIPTO, provizora, mrc_eligo],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            universal_newlines=True, errors="replace", bufsize=1,
+            start_new_session=True)
+        if self.paŭzita:
+            self._signalo(signal.SIGSTOP)
+        eliro = []
+        for linio in self.procezo.stdout:
+            linio = linio.rstrip("\n")
+            if linio.strip():
+                eliro.append(linio.strip())
+                self.protokolo("[%s] MRC %s" % (ero.nomo, linio.strip()))
+        kodo = self.procezo.wait()
+        if self.haltigita:
+            return False
+        teksto = "\n".join(eliro)
+        if kodo != 0:
+            if "no raster images" in teksto:
+                self.protokolo("[%s] MRC preterlasita: neniu rastruma bildo" % ero.nomo)
+                return False
+            raise RuntimeError("MRC malsukcesis: " + (teksto[-300:] or ("kodo %s" % kodo)))
+        if not os.path.exists(mrc_eligo):
+            raise RuntimeError("MRC ne kreis eligan PDF")
+        shutil.move(mrc_eligo, provizora)
+        self.protokolo("[%s] MRC PDF/A preta (%d bajtoj)"
+                       % (ero.nomo, os.path.getsize(provizora)))
+        return True
+
+    def _kunmeti_bildojn(self, tmp):
+        ero = self.ero
+        if not ero.bildaj_dosieroj:
+            analizi_bildojn(ero)
+        enigo = os.path.join(tmp, "kunmetita.pdf")
+        self.protokolo("[%s] kunmetas %d bildojn per img2pdf" % (ero.nomo, len(ero.bildaj_dosieroj)))
+        kodo, _, er = ruli([IMG2PDF] + ero.bildaj_dosieroj + ["-o", enigo], 1800)
+        if kodo != 0:
+            self.protokolo("[%s] img2pdf malsukcesis (%s); provas per convert"
+                           % (ero.nomo, er.strip().splitlines()[-1:] or ""))
+            kodo, _, er = ruli(["convert"] + ero.bildaj_dosieroj + [enigo], 3600)
+            if kodo != 0:
+                raise RuntimeError("ne eblis kunmeti la bildojn: " + er.strip()[-300:])
+        return enigo
+
+    def _legi_eliron(self):
+        ero = self.ero
+        for linio in self.procezo.stdout:
+            linio = linio.rstrip("\n")
+            if linio.startswith("@@PROGRESO"):
+                partoj = linio.split("\t")
+                if len(partoj) >= 5:
+                    self._progreso(partoj[1], partoj[3], partoj[4])
+                continue
+            if linio.strip():
+                self.protokolo("[%s] %s" % (ero.nomo, linio.strip()))
+
+    def _progreso(self, priskribo, sumo, nuna):
+        ero = self.ero
+        try:
+            sumo = float(sumo) if sumo else 0.0
+            nuna = float(nuna)
+        except ValueError:
+            return
+        frakcio = (nuna / sumo) if sumo else 0.0
+        if priskribo != self.fazo:
+            self.fazo = priskribo
+            self.protokolo("[%s] fazo: %s" % (ero.nomo, priskribo))
+        if priskribo.startswith("Scanning"):
+            ero.progreso = 0.05 * frakcio
+        elif priskribo in ("OCR", "Image processing"):
+            if sumo:
+                ero.paĝoj = int(sumo)
+            ero.farita_paĝoj = int(nuna)
+            ero.progreso = 0.05 + 0.85 * frakcio
+        else:
+            ero.progreso = max(ero.progreso, 0.90 + 0.08 * frakcio)
+        self.sciigi(ero)
+
+    def _fari(self, tmp):
+        ero = self.ero
+        if not OCRMYPDF:
+            raise RuntimeError("ocrmypdf ne trovita")
+        ero.stato = "laboras (%d kernoj)" % self.taskoj
+        ero.progreso, ero.farita_paĝoj, ero.eraro, ero.pdfa = 0.0, 0, "", ""
+        self.sciigi(ero)
+        enigo = self._kunmeti_bildojn(tmp) if ero.speco == "bildoj" else ero.vojo
+        provizora = os.path.join(tmp, "eligo.pdf")
+        if self.opcioj.get("devigi"):
+            reĝimo = "force"
+        elif ero.speco == "pdf" and ero.havas_tekston:
+            reĝimo = "skip"
+        else:
+            reĝimo = "default"
+        mediumo = dict(os.environ, OMP_THREAD_LIMIT="1", PYTHONUNBUFFERED="1")
+        for provo in range(2):
+            komando = self._komando(enigo, provizora, reĝimo)
+            self.protokolo("[%s] OCR=%s · %s" % (ero.nomo, self.lingvoj, " ".join(
+                os.path.basename(x) if x in (KROMAĴO, OCRMYPDF) else x for x in komando[3:])))
+            self.procezo = subprocess.Popen(
+                komando, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                universal_newlines=True, errors="replace", bufsize=1,
+                env=mediumo, start_new_session=True)
+            if self.paŭzita:          # paŭzita dum la starto
+                self._signalo(signal.SIGSTOP)
+            self._legi_eliron()
+            kodo = self.procezo.wait()
+            if self.haltigita:
+                ero.stato = "haltigita"
+                self.protokolo("[%s] haltigita de la uzanto" % ero.nomo)
+                return
+            if kodo == 6 and reĝimo == "default":   # PriorOcrFoundError
+                self.protokolo("[%s] jam havas tekston: reprovas per --skip-text" % ero.nomo)
+                reĝimo = "skip"
+                continue
+            break
+        if kodo != 0 or not os.path.exists(provizora):
+            raise RuntimeError("ocrmypdf finiĝis kun kodo %s" % kodo)
+
+        mrc_uzita = False
+        if self.opcioj.get("mrc"):
+            mrc_uzita = self._apliki_mrc(tmp, provizora)
+            if self.haltigita:
+                ero.stato = "haltigita"
+                self.protokolo("[%s] haltigita de la uzanto" % ero.nomo)
+                return
+
+        os.makedirs(os.path.dirname(ero.eligo), exist_ok=True)
+        shutil.move(provizora, ero.eligo)
+        ero.progreso = 0.98
+        self.sciigi(ero)
+
+        # ba:ocrRecepto (gvidilo §2.1b), sen tuŝi Producer/CreatorTool
+        recepto = ("ocrmypdf %s + tesseract %s; langs=%s; psm=3; mode=%s; jobs=%d; gs %s; "
+                   "mrc=%s; tekstrekonilo %s"
+                   % (versio("ocrmypdf"), versio("tesseract"),
+                      self.lingvoj, reĝimo, self.taskoj, versio("gs"),
+                      "1" if mrc_uzita else "0",
+                      datetime.date.today().isoformat()))
+        if VENV_PITONO:
+            kodo, _, er = ruli([VENV_PITONO, "-c", METADATUMA_SKRIPTO, ero.eligo, recepto], 300)
+            if kodo != 0:
+                self.protokolo("[%s] averto: ba:ocrRecepto ne skribita: %s"
+                               % (ero.nomo, er.strip()[-200:]))
+        if self.opcioj.get("verapdf") and os.path.exists(VERAPDF):
+            ero.pdfa = "?"
+            for gusto in ("2u", "2b"):
+                _, el, _ = ruli([VERAPDF, "--flavour", gusto, ero.eligo], 900)
+                if 'isCompliant="true"' in el:
+                    ero.pdfa = "PDF/A-" + gusto
+                    break
+            else:
+                ero.pdfa = "ne PDF/A"
+            self.protokolo("[%s] veraPDF: %s" % (ero.nomo, ero.pdfa))
+        daŭro = time.time() - self.komenco
+        ero.progreso = 1.0
+        ero.farita_paĝoj = ero.paĝoj
+        ero.stato = "farita" + (" · " + ero.pdfa if ero.pdfa else "")
+        ero.eligo_dato = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.protokolo("[%s] FARITA en %s → %s" % (ero.nomo, daŭro_teksto(daŭro), ero.eligo))
+
+
+# ---------------------------------------------------------------------------
+# Planilo: vico de eroj + reguligo de paraleleco laŭ la CPU-celo
+# ---------------------------------------------------------------------------
+
+class Planilo(threading.Thread):
+    """Lanĉas la laborojn, tenante la CPU-uzon proksime al la celo.
+
+    Buĝeto = etaĝo(nproc × celo%) kernoj (min. 1).  Nova ero ricevas
+    --jobs = libera // min(atendantaj, libera), do unu granda PDF uzas ĉiujn
+    liberajn kernojn kaj multaj malgrandaj ruliĝas samtempe.  Ĉiujn 3 s la
+    planilo mezuras la realan CPU-uzon: se ĝi superas la celon je >8 punktoj,
+    la buĝeto malpliiĝas (la plej nova laboro estas paŭzigita per SIGSTOP);
+    se ĝi estas >8 punktojn sub la celo, la buĝeto kreskas (daŭrigo de
+    paŭzitaj aŭ lanĉo de pliaj eroj).  La celo ŝanĝeblas dum la laboro."""
+
+    def __init__(self, eroj, ĝeneralaj_lingvoj, celo, opcioj, protokolo, sciigi,
+                 fine, cpu_sciigi=None, eliga_dosierujo=None):
+        threading.Thread.__init__(self, daemon=True)
+        self.eroj = eroj
+        self.ĝeneralaj_lingvoj = ĝeneralaj_lingvoj
+        self.celo = celo
+        self.opcioj = opcioj
+        self.protokolo = protokolo
+        self.sciigi = sciigi
+        self.fine = fine
+        self.cpu_sciigi = cpu_sciigi
+        self.eliga_dosierujo = eliga_dosierujo
+        self.korekto = 0
+        self.haltigi_peto = False
+        self.kurantaj = []
+        self.cpu = 0.0
+        self.komenco = time.time()
+        self.lasta_nomo = ""
+        self.lastaj_lingvoj = ĝeneralaj_lingvoj
+
+    def ŝanĝi_celon(self, celo):
+        if int(celo) != int(self.celo):
+            self.celo = celo
+            self.korekto = 0
+            self.protokolo("CPU-celo ŝanĝita al %d%% → buĝeto %d kernoj"
+                           % (celo, self.baza_buĝeto()))
+
+    def baza_buĝeto(self):
+        return max(1, int(math.floor(NPROC * self.celo / 100.0)))
+
+    def efika_buĝeto(self):
+        return max(1, min(NPROC, self.baza_buĝeto() + self.korekto))
+
+    def haltigi(self):
+        self.haltigi_peto = True
+        for l in list(self.kurantaj):
+            l.haltigi()
+
+    def stata_linio(self, fina=False):
+        """Linio laŭ la formato de la gvidilo §0.1."""
+        sumo = len(self.eroj)
+        faritaj = sum(1 for e in self.eroj if e.stato.startswith("farita"))
+        eraroj = sum(1 for e in self.eroj if e.stato == "ERARO")
+        pretaj = faritaj + eraroj
+        paĝoj_sumo = sum(e.paĝoj for e in self.eroj) or 1
+        paĝoj_faritaj = sum(e.paĝoj if e.progreso >= 1.0 else e.farita_paĝoj for e in self.eroj)
+        pasinta = time.time() - self.komenco
+        if paĝoj_faritaj >= 3 and pasinta > 20:
+            restas = pasinta * (paĝoj_sumo - paĝoj_faritaj) / float(paĝoj_faritaj)
+            fino = datetime.datetime.now() + datetime.timedelta(seconds=restas)
+            morgaŭ = "morgaŭ " if fino.date() != datetime.date.today() else ""
+            eta = "ETA %s%s (%s)" % (morgaŭ, fino.strftime("%H:%M"), daŭro_teksto(restas))
+        else:
+            eta = "ETA --:--"
+        procento = 100.0 * paĝoj_faritaj / paĝoj_sumo
+        metapdf = sum(1 for e in self.eroj if e.stato.startswith("farita"))
+        linio = ("%s  %s  OCR=%s %d/%d (%d%%) [%s] · metapdf %d/%d · CPU %d%% · "
+                 "Espacio %.1f GB · último: %s"
+                 % (nun_hhmm(), eta, self.lastaj_lingvoj, pretaj, sumo, procento,
+                    teksta_breto(procento / 100.0), metapdf, sumo, self.cpu,
+                    libera_spaco_gb(self.eliga_dosierujo or "/"), self.lasta_nomo or "-"))
+        if eraroj:
+            linio += " · fiaskoj %d" % eraroj
+        return linio
+
+    def run(self):
+        atendantaj = collections.deque(self.eroj)
+        mezurilo = CpuMezurilo()
+        lasta_mezuro = lasta_stato = time.time()
+        self.protokolo("Komenco: %d eroj · %d kernoj · CPU-celo %d%% → buĝeto %d"
+                       % (len(self.eroj), NPROC, self.celo, self.baza_buĝeto()))
+        while (atendantaj or self.kurantaj) and not self.haltigi_peto:
+            for l in list(self.kurantaj):
+                if not l.is_alive():
+                    self.kurantaj.remove(l)
+                    self.lasta_nomo = l.ero.nomo
+            nun = time.time()
+            if nun - lasta_mezuro >= 3:
+                lasta_mezuro = nun
+                self.cpu = mezurilo.mezuri()
+                if self.kurantaj:
+                    if self.cpu > self.celo + 8:
+                        self.korekto = max(self.korekto - 1, -NPROC)
+                    elif self.cpu < self.celo - 8 and (atendantaj or any(
+                            l.paŭzita for l in self.kurantaj)):
+                        self.korekto = min(self.korekto + 1, NPROC)
+                if self.cpu_sciigi:
+                    self.cpu_sciigi(self.cpu, self.efika_buĝeto())
+            buĝeto = self.efika_buĝeto()
+            aktivaj = [l for l in self.kurantaj if not l.paŭzita]
+            uzataj = sum(l.taskoj for l in aktivaj)
+            # Tro multe: paŭzigu la plej novajn (almenaŭ unu restas aktiva)
+            while uzataj > buĝeto and len(aktivaj) > 1:
+                l = aktivaj.pop()
+                l.paŭzi()
+                uzataj -= l.taskoj
+            # Spaco: unue daŭrigu paŭzitajn
+            for l in [l for l in self.kurantaj if l.paŭzita]:
+                if uzataj + l.taskoj <= buĝeto or not aktivaj:
+                    l.daŭrigi()
+                    aktivaj.append(l)
+                    uzataj += l.taskoj
+            libera = buĝeto - uzataj
+            if (atendantaj and libera > 0 and not any(l.paŭzita for l in self.kurantaj)):
+                n = min(len(atendantaj), libera)
+                taskoj = max(1, libera // n)
+                ero = atendantaj.popleft()
+                lingvoj = normigi_lingvojn(ero.lingvoj or self.ĝeneralaj_lingvoj)
+                self.lastaj_lingvoj = lingvoj
+                l = Laboro(ero, lingvoj, taskoj, self.opcioj, self.protokolo, self.sciigi)
+                self.kurantaj.append(l)
+                l.start()
+            if nun - lasta_stato >= 30:
+                lasta_stato = nun
+                self.protokolo(self.stata_linio(), kruda=True)
+            time.sleep(0.5)
+        for l in self.kurantaj:
+            l.join(10)
+        for e in atendantaj:
+            e.stato = "ne farita"
+            self.sciigi(e)
+        faritaj = sum(1 for e in self.eroj if e.stato.startswith("farita"))
+        eraroj = sum(1 for e in self.eroj if e.stato == "ERARO")
+        self.protokolo(self.stata_linio(fina=True), kruda=True)
+        if self.haltigi_peto:
+            resumo = "ERARO: haltigita de la uzanto (%d/%d faritaj)" % (faritaj, len(self.eroj))
+        else:
+            resumo = "FINITA: %d PDF faritaj, %d fiaskoj, en %s" % (
+                faritaj, eraroj, daŭro_teksto(time.time() - self.komenco))
+        self.protokolo(resumo, kruda=True)
+        self.fine(faritaj, eraroj, self.haltigi_peto, resumo)
+
+
+# ---------------------------------------------------------------------------
+# Protokolo (log-dosiero por tail -f)
+# ---------------------------------------------------------------------------
+
+class Protokolo:
+    """Aldonas liniojn al _progreso.log (neniam reskribas)."""
+
+    def __init__(self, vojo):
+        self.vojo = vojo
+        self.ŝlosilo = threading.Lock()
+
+    def ŝanĝi_vojon(self, vojo):
+        with self.ŝlosilo:
+            self.vojo = vojo
+
+    def __call__(self, mesaĝo, kruda=False):
+        linio = mesaĝo if kruda else "%s  %s" % (nun_hhmm(), mesaĝo)
+        with self.ŝlosilo:
+            try:
+                os.makedirs(os.path.dirname(self.vojo), exist_ok=True)
+                with open(self.vojo, "a", encoding="utf-8") as f:
+                    f.write(linio + "\n")
+            except OSError as e:
+                sys.stderr.write("protokolo: %s\n" % e)
+
+
+# ---------------------------------------------------------------------------
+# Fino: sono, sciigo, dormigo
+# ---------------------------------------------------------------------------
+
+def ludi_sonon():
+    """Ludas simplan sonon; redonas True se sukcesis."""
+    if os.path.exists(SONO_FINO):
+        for ludilo in ("paplay", "ogg123"):
+            if shutil.which(ludilo) and ruli([ludilo, SONO_FINO], 15)[0] == 0:
+                return True
+    if shutil.which("aplay"):
+        import struct
+        import wave
+        vojo = os.path.join(tempfile.gettempdir(), "tekstrekonilo_bip.wav")
+        try:
+            with wave.open(vojo, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(22050)
+                kadroj = b"".join(
+                    struct.pack("<h", int(12000 * math.sin(2 * math.pi * f * i / 22050.0)))
+                    for f in (880, 1320) for i in range(int(22050 * 0.25)))
+                w.writeframes(kadroj)
+            return ruli(["aplay", "-q", vojo], 15)[0] == 0
+        except Exception:
+            return False
+    return False
+
+
+def sistema_sciigo(titolo, teksto):
+    if shutil.which("notify-send"):
+        ruli(["notify-send", "-u", "normal", "-i", "document-save", titolo, teksto], 10)
+
+
+def dormigi_komputilon():
+    return ruli(["systemctl", "suspend"], 30)

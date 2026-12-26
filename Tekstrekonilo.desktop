@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Tekstrekonilo
+Name[es]=Tekstrekonilo (OCR)
+Comment=OCR de gazetoj por BitArkivo (ocrmypdf + tesseract)
+Exec=/home/kapis/bitarkivo/scripts/tekstrekonilo/ruli_tekstrekonilon.sh
+Path=/home/kapis/bitarkivo/scripts/tekstrekonilo
+Icon=scanner
+Terminal=false
+Categories=Office;
