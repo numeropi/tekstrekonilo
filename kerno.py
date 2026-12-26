@@ -927,6 +927,123 @@ def _kaŭzo_ocrmypdf(linioj):
     return unikaj[-5:]
 
 
+
+# ---------------------------------------------------------------------------
+# Paĝoj deklaritaj je ~10 ppi (gigantaj paĝoj, ekz. dLibra-PDF-oj):
+# ocrmypdf/Ghostscript konsumus ĉian memoron je tia paĝogrando.
+# ---------------------------------------------------------------------------
+
+PPI_CELA = 150.0
+PPI_SOJLO = 50.0
+
+
+def _pdf_bildaj_ppioj(vojo):
+    """Listo de x-ppi de la bildoj (pdfimages -list)."""
+    _, el, _ = ruli(["pdfimages", "-list", vojo], 600)
+    ppioj = []
+    for linio in el.splitlines()[2:]:
+        kampoj = linio.split()
+        if len(kampoj) >= 14 and kampoj[2] == "image":
+            try:
+                ppioj.append(int(kampoj[12]))
+            except ValueError:
+                pass
+    return ppioj
+
+
+def _pdf_userunit_kaj_grando(vojo):
+    """(maksimuma UserUnit, maksimuma paĝoflanko en pt × UserUnit) aŭ (1, 0)."""
+    try:
+        import pikepdf
+        with pikepdf.open(vojo) as pdf:
+            uu = 1.0
+            flanko = 0.0
+            for p in pdf.pages:
+                u = float(p.get("/UserUnit", 1))
+                uu = max(uu, u)
+                mb = [float(x) for x in p.MediaBox]
+                flanko = max(flanko, max(abs(mb[2] - mb[0]), abs(mb[3] - mb[1])) * u)
+            return uu, flanko
+    except Exception:  # noqa: BLE001
+        return 1.0, 0.0
+
+
+def _skali_skatolon(page, ŝlosilo, s, ox, oy):
+    b = page.get(ŝlosilo)
+    if b is None:
+        return
+    import pikepdf
+    v = [float(x) for x in b]
+    page[ŝlosilo] = pikepdf.Array([ox + (v[0] - ox) * s, oy + (v[1] - oy) * s,
+                                  ox + (v[2] - ox) * s, oy + (v[3] - oy) * s])
+
+
+def korekti_ppi_se_necese(vojo, tmp, protokolo=None, nomo=None):
+    """Se la PDF havas bildojn je < PPI_SOJLO ppi (aŭ gigantajn paĝojn kun
+    UserUnit > 1), skribas senperdan korektitan kopion en tmp (skalas la
+    paĝskatolojn al ~PPI_CELA ppi, forigas /UserUnit, kaj metas cm-skalon
+    komence de la enhava fluo, q ... Q; bildoj ne estas rekunpremitaj) kaj
+    redonas ĝian vojon. Alie redonas vojo. La fonta dosiero neniam estas ŝanĝita."""
+    nomo = nomo or os.path.basename(vojo)
+    try:
+        ppioj = _pdf_bildaj_ppioj(vojo)
+        uu, flanko = _pdf_userunit_kaj_grando(vojo)
+        ppi = None
+        if ppioj:
+            ppioj.sort()
+            ppi = ppioj[len(ppioj) // 2]
+        if not ((ppi is not None and ppi < PPI_SOJLO) or (flanko > 2000 and uu > 1)
+                or flanko > 3000):
+            return vojo
+        if ppi is None or ppi <= 0:
+            # sen bildoj: skalu laŭ la paĝoflanko al ~842 pt (A4-alto)
+            s = 842.0 / flanko if flanko else 1.0
+            ppi = 0
+        else:
+            s = ppi / PPI_CELA
+        if s >= 1.0:
+            return vojo
+        import pikepdf
+        celo = os.path.join(tmp, "ppi_korektita.pdf")
+        with pikepdf.open(vojo) as pdf:
+            for p in pdf.pages:
+                mb = [float(x) for x in p.MediaBox]
+                ox, oy = mb[0], mb[1]
+                for ŝlosilo in ("/MediaBox", "/CropBox", "/TrimBox", "/BleedBox", "/ArtBox"):
+                    _skali_skatolon(p, ŝlosilo, s, ox, oy)
+                if "/UserUnit" in p:
+                    del p["/UserUnit"]
+                annots = p.get("/Annots")
+                if annots is not None:
+                    for a in annots:
+                        r = a.get("/Rect")
+                        if r is not None:
+                            v = [float(x) for x in r]
+                            a["/Rect"] = pikepdf.Array([
+                                ox + (v[0] - ox) * s, oy + (v[1] - oy) * s,
+                                ox + (v[2] - ox) * s, oy + (v[3] - oy) * s])
+                enhavo = p.get("/Contents")
+                pre = pdf.make_stream(("q %.8f 0 0 %.8f %.4f %.4f cm\n"
+                                       % (s, s, ox * (1 - s), oy * (1 - s))).encode())
+                post = pdf.make_stream(b"\nQ\n")
+                if isinstance(enhavo, pikepdf.Array):
+                    p["/Contents"] = pikepdf.Array([pre] + list(enhavo) + [post])
+                elif enhavo is None:
+                    p["/Contents"] = pikepdf.Array([pre, post])
+                else:
+                    p["/Contents"] = pikepdf.Array([pre, enhavo, post])
+            pdf.save(celo, compress_streams=False,
+                     object_stream_mode=pikepdf.ObjectStreamMode.preserve)
+        if protokolo:
+            protokolo("[%s] korektis paĝograndon: %s ppi → %d ppi (provizora kopio, fonto ne ŝanĝita)"
+                      % (nomo, ("%g" % ppi) if ppi else "?", int(PPI_CELA)))
+        return celo
+    except Exception as e:  # noqa: BLE001
+        if protokolo:
+            protokolo("[%s] averto: kontrolo de paĝogrando/ppi malsukcesis: %s" % (nomo, e))
+        return vojo
+
+
 class Laboro(threading.Thread):
     """Rulas ocrmypdf por unu ero en propra procezgrupo (paŭzebla)."""
 
@@ -1256,6 +1373,7 @@ class Laboro(threading.Thread):
         ero.progreso, ero.farita_paĝoj, ero.eraro, ero.pdfa = 0.0, 0, "", ""
         self.sciigi(ero)
         enigo = self._kunmeti_bildojn(tmp) if ero.speco == "bildoj" else ero.vojo
+        enigo = korekti_ppi_se_necese(enigo, tmp, self.protokolo, ero.nomo)
         provizora = os.path.join(tmp, "eligo.pdf")
         if self.opcioj.get("devigi"):
             reĝimo = "force"
