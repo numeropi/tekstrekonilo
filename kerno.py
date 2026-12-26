@@ -550,6 +550,7 @@ def certigi_analizon(ero, eliga_dosierujo=None, protokolo=None):
     return True
 
 
+SEN_TEKSTO_MESAĜO = "neniu teksta tavolo — uzu la butonon OCR"
 NUR_TEKSTO_MAKS_JOBOJ = 2     # «Krei ocr.txt»: maksimume tiom da kernoj por unu ero
 
 
@@ -1177,16 +1178,16 @@ class Laboro(threading.Thread):
 
     def _elpreni_ekzistantan_tekston(self):
         """Se la PDF jam havas tekstan tavolon, skribas <fonto>.ocr.epo.nor.txt
-        per pdftotext -layout (sen OCR). Redonas True se la dosiero estis skribita."""
+        per pdftotext -layout (sen OCR). Redonas "farita", "sen_teksto" aŭ
+        "pdftotext_malsukcesis"."""
         ero = self.ero
         try:
             havas, priskribo = pdf_teksta_tavolo(ero.vojo)
         except Exception as e:  # noqa: BLE001
             havas, priskribo = False, "kontrolo malsukcesis: %s" % e
         if not havas:
-            self.protokolo("[%s] vojo: ocrmypdf %s (sen teksta tavolo: %s)"
-                           % (ero.nomo, EPO_NOR_LINGVOJ, priskribo))
-            return False
+            self.protokolo("[%s] sen teksta tavolo (%s)" % (ero.nomo, priskribo))
+            return "sen_teksto"
         celo = vojo_de_epo_nor_teksto(ero)
         provizora = celo + ".tmp"
         ero.stato = "elprenas tekston (pdftotext)"
@@ -1195,9 +1196,9 @@ class Laboro(threading.Thread):
         if kodo != 0 or not os.path.isfile(provizora) or os.path.getsize(provizora) == 0:
             if os.path.exists(provizora):
                 os.remove(provizora)
-            self.protokolo("[%s] pdftotext malsukcesis (kodo %s: %s); vojo: ocrmypdf %s"
-                           % (ero.nomo, kodo, er.strip()[-200:], EPO_NOR_LINGVOJ))
-            return False
+            self.protokolo("[%s] pdftotext malsukcesis (kodo %s: %s)"
+                           % (ero.nomo, kodo, er.strip()[-200:]))
+            return "pdftotext_malsukcesis"
         os.replace(provizora, celo)
         ero.epo_nor_teksto = celo
         ero.progreso = 1.0
@@ -1207,111 +1208,39 @@ class Laboro(threading.Thread):
                        % (ero.nomo, priskribo, celo, os.path.getsize(celo)))
         self.protokolo("[%s] FARITA (nur teksto) en %s → %s"
                        % (ero.nomo, daŭro_teksto(time.time() - self.komenco), celo))
-        return True
+        return "farita"
 
     # --- nur la teksta dosiero <fonto>.ocr.epo.nor.txt (butono «Krei ocr.txt») ---
     def _fari_nur_tekston(self, tmp):
-        """Kreas nur <fonto>.ocr.epo.nor.txt (epo+nor), sen krei nek anstataŭigi
-        la OCR-PDF-on.  Rulas ocrmypdf --force-ocr kun la kromdosiero (sidecar)
-        al provizora PDF en tmp, kiu estas forĵetata.  Samaj reprovoj je kodo 7
-        kiel la ĉefa OCR."""
+        """Kreas nur <fonto>.ocr.epo.nor.txt el la teksto, kiun la PDF jam havas,
+        per pdftotext -layout.  Neniam rulas OCR-on: se la PDF ne havas tekstan
+        tavolon (aŭ la ero estas bilda dosierujo), la ero estas markita kiel
+        ERARO «neniu teksta tavolo — uzu la butonon OCR» kaj neniu .txt estas
+        kreita; la laboro daŭras per la sekva ero."""
         ero = self.ero
-        if not OCRMYPDF:
-            raise RuntimeError("ocrmypdf ne trovita")
-        ero.stato = "teksto %s (%d kernoj)" % (EPO_NOR_LINGVOJ, self.taskoj)
         ero.progreso, ero.farita_paĝoj, ero.eraro = 0.0, 0, ""
         ero.epo_nor_teksto = ""
         ero.epo_nor_eraro = False
-        # Memorsekure: maksimume NUR_TEKSTO_MAKS_JOBOJ kernoj, kaj nur 1 se
-        # malmulte da memoro disponeblas.
-        self.taskoj = max(1, min(int(self.taskoj), NUR_TEKSTO_MAKS_JOBOJ))
-        disponebla = memoro_disponebla_mb()
-        if disponebla is not None and disponebla < 1500 and self.taskoj > 1:
-            self.protokolo("[%s] malmulte da disponebla memoro (%d MB): --jobs 1"
-                           % (ero.nomo, disponebla))
-            self.taskoj = 1
-        ero.stato = "teksto %s (%d kernoj)" % (EPO_NOR_LINGVOJ, self.taskoj)
-        self.sciigi(ero)
-        if ero.speco == "pdf" and self._elpreni_ekzistantan_tekston():
-            return
-        enigo = self._kunmeti_bildojn(tmp) if ero.speco == "bildoj" else ero.vojo
-        kromflanko = os.path.join(tmp, "epo_nor.txt")
-        forĵeti = os.path.join(tmp, "epo_nor_forĵeti.pdf")
-        mediumo = dict(os.environ, OMP_THREAD_LIMIT="1", PYTHONUNBUFFERED="1")
-        reprovoj_kodo7 = 0
-        self.ocr_eligo = []
-        kodo = None
-        for provo in range(4):
-            for p in (kromflanko, forĵeti):
-                if os.path.exists(p):
-                    os.remove(p)
-            komando = ["nice", "-n", "10", OCRMYPDF, "-v", "1", "-l", EPO_NOR_LINGVOJ,
-                       "--jobs", str(self.taskoj), "--optimize", "0",
-                       "--tesseract-pagesegmode", "3", "--tesseract-timeout", "3600",
-                       "--plugin", KROMAĴO,
-                       "--force-ocr", "--output-type", "pdf",
-                       "--sidecar", kromflanko, enigo, forĵeti]
-            if ero.speco == "bildoj" and provo == 0:
-                self.protokolo("[%s] vojo: ocrmypdf %s (bilda dosierujo)" % (ero.nomo, EPO_NOR_LINGVOJ))
-            self.protokolo("[%s] nur teksto %s · %s" % (ero.nomo, EPO_NOR_LINGVOJ, " ".join(
-                os.path.basename(x) if x in (KROMAĴO, OCRMYPDF) else x for x in komando[3:])))
-            self.procezo = subprocess.Popen(
-                komando, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                universal_newlines=True, errors="replace", bufsize=1,
-                env=mediumo, start_new_session=True)
-            if self.paŭzita:
-                self._signalo(signal.SIGSTOP)
-            self._legi_eliron()
-            kodo = self.procezo.wait()
+        if ero.speco == "pdf":
+            rezulto = self._elpreni_ekzistantan_tekston()
+            if rezulto == "farita":
+                return
             if self.haltigita:
                 ero.stato = "haltigita"
                 self.protokolo("[%s] haltigita de la uzanto" % ero.nomo)
                 return
-            if kodo in (7, -9, -15) and reprovoj_kodo7 < 2:
-                self._protokoli_kaŭzon(kodo)
-                reprovoj_kodo7 += 1
-                if reprovoj_kodo7 == 1:
-                    self.protokolo("[%s] ocrmypdf malsukcesis (kodo %s, infana procezo); "
-                                   "reprovas (1/2) per la samaj opcioj" % (ero.nomo, kodo))
-                else:
-                    self.taskoj = 1
-                    disponebla = memoro_disponebla_mb()
-                    if disponebla is not None and disponebla < 1500:
-                        self.protokolo("[%s] malmulte da disponebla memoro (%d MB): atendas 30 s"
-                                       % (ero.nomo, disponebla))
-                        for _ in range(60):
-                            if self.haltigita:
-                                break
-                            time.sleep(0.5)
-                    if self.haltigita:
-                        ero.stato = "haltigita"
-                        self.protokolo("[%s] haltigita de la uzanto" % ero.nomo)
-                        return
-                    self.protokolo("[%s] ocrmypdf denove malsukcesis (kodo %s); reprovas (2/2) "
-                                   "per --jobs 1" % (ero.nomo, kodo))
-                continue
-            break
-        if kodo != 0 or not os.path.isfile(kromflanko):
-            if kodo != 0:
-                self._protokoli_kaŭzon(kodo)
-            ero.epo_nor_eraro = True
-            if reprovoj_kodo7:
-                raise RuntimeError("ocrmypdf finiĝis kun kodo %s (ankaŭ post %d reprovoj)"
-                                   % (kodo, reprovoj_kodo7))
-            raise RuntimeError("ocrmypdf finiĝis kun kodo %s%s" % (
-                kodo, "" if os.path.isfile(kromflanko) or kodo != 0 else " (sen kromdosiero)"))
-        celo = vojo_de_epo_nor_teksto(ero)
-        provizora = celo + ".tmp"
-        shutil.copyfile(kromflanko, provizora)
-        os.replace(provizora, celo)
-        ero.epo_nor_teksto = celo
-        self.protokolo("[%s] teksto %s → %s (%d bajtoj)"
-                       % (ero.nomo, EPO_NOR_LINGVOJ, celo, os.path.getsize(celo)))
-        ero.progreso = 1.0
-        ero.farita_paĝoj = ero.paĝoj
-        ero.stato = "farita · +" + EPO_NOR_SUFIKSO
-        self.protokolo("[%s] FARITA (nur teksto) en %s → %s"
-                       % (ero.nomo, daŭro_teksto(time.time() - self.komenco), celo))
+            if rezulto == "pdftotext_malsukcesis":
+                mesaĝo = "pdftotext malsukcesis — uzu la butonon OCR"
+            else:
+                mesaĝo = SEN_TEKSTO_MESAĜO
+        else:
+            mesaĝo = SEN_TEKSTO_MESAĜO
+            self.protokolo("[%s] bilda dosierujo: neniu teksta tavolo" % ero.nomo)
+        ero.epo_nor_eraro = True
+        ero.stato = "ERARO"
+        ero.eraro = mesaĝo
+        self.protokolo("[%s] ERARO: %s (neniu OCR farita, neniu %s kreita)"
+                       % (ero.nomo, mesaĝo, EPO_NOR_SUFIKSO))
 
     def _fari(self, tmp):
         certigi_analizon(self.ero, protokolo=self.protokolo)
