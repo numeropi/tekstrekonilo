@@ -345,8 +345,8 @@ def analizi_pdf(ero):
         ero.klaso = "teksto+bildoj"
     else:
         ero.klaso = "malplena"
-    # Defaŭlte markitaj: nur tiuj sen teksta tavolo
-    ero.markita = ero.klaso in ("skanaĵo", "malplena")
+    # Defaŭlte ĉiuj eroj restas markitaj (ankaŭ PDF-oj kun teksta tavolo);
+    # nur la uzanto malmarkas.
 
 
 def analizi_bildojn(ero):
@@ -451,7 +451,6 @@ def analizi(ero, eliga_dosierujo):
             ero.bajtoj_post = kalkuli_bajtojn_post_ocr(ero)   # OCR-eligo jam ekzistas
         ero.eligo_dato = datetime.datetime.fromtimestamp(
             os.path.getmtime(ero.eligo)).strftime("%Y-%m-%d %H:%M")
-        ero.markita = False
         ero.stato = "eligo jam ekzistas (%s)" % ero.eligo_dato
     else:
         ero.stato = "atendas" if ero.markita else "ne markita"
