@@ -9,11 +9,13 @@ OMP_THREAD_LIMIT=1, notify-send kaj (laŭvole) systemctl suspend je la fino.
 
 Lanĉo:  /usr/bin/python3 tekstrekonilo.py [dosierujo|PDF ...]
 """
+import datetime
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import urllib.parse
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -77,10 +79,145 @@ def malkodi_faligitajn(datumoj, dividi_liston):
     return vojoj
 
 
+BAZA_TITOLO = "Tekstrekonilo — OCR por BitArkivo"
+
+
+def formati_daŭron(sekundoj):
+    """Mallonga daŭro por la fenestra titolo: <1m, 14m, 2h05m."""
+    sekundoj = max(0.0, float(sekundoj))
+    if sekundoj < 60.0:
+        return "<1m"
+    minutoj = int(round(sekundoj / 60.0))
+    if minutoj < 60:
+        return "%dm" % minutoj
+    horoj, rest_min = divmod(minutoj, 60)
+    return "%dh%02dm" % (horoj, rest_min)
+
+
+def formati_finhoron(fino, nun=None):
+    """Horo de fino; inkluzivas la tagon se ĝi ne estas hodiaŭ."""
+    nun = nun or datetime.datetime.now()
+    if fino.date() == nun.date():
+        return fino.strftime("%H:%M")
+    if fino.date() == nun.date() + datetime.timedelta(days=1):
+        return "morgaŭ " + fino.strftime("%H:%M")
+    return fino.strftime("%Y-%m-%d %H:%M")
+
+
+def _ero_preterlasita(ero):
+    stato = getattr(ero, "stato", "") or ""
+    return (stato.startswith(("preterlasita", "eligo jam ekzistas"))
+            or stato == "neniu bildo")
+
+
+def _ero_farita(ero):
+    stato = getattr(ero, "stato", "") or ""
+    return stato.startswith(("farita", "reduktita")) or getattr(ero, "progreso", 0.0) >= 1.0
+
+
+class EtaKalkulilo:
+    """Kalkulas la progreson kaj antaŭviditan finon (ETA) por la tuta vico.
+
+    Uzas mezuritan rapidon laŭ paĝoj se ĉiuj aktivaj eroj havas paĝnombron,
+    alie laŭ dosieroj. Ne kalkulas paŭzitan tempon nek preterlasitajn erojn.
+    """
+
+    def __init__(self, etikedo="OCR", min_sekundoj=5.0, nun_mono=None):
+        self.etikedo = etikedo
+        self.min_sekundoj = float(min_sekundoj)
+        self.aktiva_sek = 0.0
+        self._lasta_tik = time.monotonic() if nun_mono is None else float(nun_mono)
+
+    def _sumi_laboron(self, eroj):
+        aktivaj = [e for e in eroj if not _ero_preterlasita(e)]
+        tuta_eroj = len(aktivaj)
+        pretaj = sum(1 for e in aktivaj if _ero_farita(e) or e.stato == "ERARO")
+        faritaj = sum(1 for e in aktivaj if _ero_farita(e))
+        uzas_paĝojn = bool(aktivaj) and all(getattr(e, "paĝoj", 0) > 0 for e in aktivaj)
+
+        laborita = 0.0
+        restanta = 0.0
+        tuta_laboro = 0.0
+        realaj_paĝoj = 0
+
+        for e in aktivaj:
+            prog = max(0.0, min(1.0, float(getattr(e, "progreso", 0.0))))
+            pezo = float(e.paĝoj) if uzas_paĝojn else 1.0
+            if _ero_farita(e):
+                laborita += pezo
+                tuta_laboro += pezo
+                if uzas_paĝojn:
+                    realaj_paĝoj += e.paĝoj
+            elif e.stato == "ERARO":
+                far = pezo * prog
+                laborita += far
+                tuta_laboro += far
+                if uzas_paĝojn:
+                    realaj_paĝoj += getattr(e, "farita_paĝoj", 0)
+            else:
+                far = pezo * prog
+                laborita += far
+                restanta += pezo - far
+                tuta_laboro += pezo
+                if uzas_paĝojn:
+                    realaj_paĝoj += getattr(e, "farita_paĝoj", 0)
+
+        return {
+            "tuta_eroj": tuta_eroj,
+            "pretaj": pretaj,
+            "faritaj": faritaj,
+            "uzas_paĝojn": uzas_paĝojn,
+            "laborita": laborita,
+            "restanta": restanta,
+            "tuta_laboro": tuta_laboro,
+            "realaj_paĝoj": realaj_paĝoj,
+        }
+
+    def ĝisdatigi(self, eroj, paŭzita=False, nun_mono=None, nun_dt=None):
+        nun_m = time.monotonic() if nun_mono is None else float(nun_mono)
+        dt = nun_m - self._lasta_tik
+        self._lasta_tik = nun_m
+        if not paŭzita and dt > 0.0:
+            self.aktiva_sek += dt
+
+        s = self._sumi_laboron(eroj)
+        if s["tuta_laboro"] > 0.0:
+            procento = int(round(100.0 * s["laborita"] / s["tuta_laboro"]))
+            if s["restanta"] > 1e-6:
+                procento = min(99, procento)
+            procento = max(0, min(100, procento))
+        else:
+            procento = 0
+
+        kapo = "Tekstrekonilo — %s %d%% (%d/%d)" % (
+            self.etikedo, procento, s["pretaj"], s["tuta_eroj"])
+
+        if paŭzita:
+            return "%s · paŭzita" % kapo
+
+        sufiĉe_tempo = self.aktiva_sek >= self.min_sekundoj
+        if s["uzas_paĝojn"]:
+            min_paĝoj = 2 if s["tuta_laboro"] >= 4 else 1
+            sufiĉe_laboro = s["realaj_paĝoj"] >= min_paĝoj and s["laborita"] > 0.0
+        else:
+            sufiĉe_laboro = s["laborita"] >= 0.5 or s["faritaj"] >= 1
+
+        if sufiĉe_tempo and sufiĉe_laboro and s["laborita"] > 0.0:
+            rapido = s["laborita"] / self.aktiva_sek
+            restas = s["restanta"] / rapido
+            nun_d = nun_dt or datetime.datetime.now()
+            fino = nun_d + datetime.timedelta(seconds=restas)
+            return "%s · ETA %s (restas %s)" % (
+                kapo, formati_finhoron(fino, nun_d), formati_daŭron(restas))
+
+        return "%s · kalkulas ETA…" % kapo
+
+
 class Tekstrekonilo:
     def __init__(self, radiko):
         self.radiko = radiko
-        radiko.title("Tekstrekonilo — OCR por BitArkivo")
+        self._lasta_titolo = BAZA_TITOLO
+        radiko.title(BAZA_TITOLO)
         radiko.geometry("1350x820")
         radiko.minsize(900, 560)
 
@@ -97,6 +234,8 @@ class Tekstrekonilo:
         self.vosto_pozicio = 0
         self._ĝisdatigotaj = set()
         self.stato_konservenda = None
+        self.eta_kalkulilo = None
+        self._lasta_titola_ĝisdatigo = 0.0
 
         # Variabloj de la supraj elektiloj
         self.var_dormigi = tk.BooleanVar(value=False)
@@ -607,6 +746,8 @@ class Tekstrekonilo:
             e.iid = self.arbo.insert("", "end", values=self._valoroj(e))
             self.eroj_laŭ_iid[e.iid] = e
         self.etikedo_eligo.config(text="Eligo: " + self.eliga_dosierujo())
+        if not self._laboras():
+            self._agordi_titolon(BAZA_TITOLO)
         self.var_stato.set("Analizas %d erojn…" % len(eroj))
         self.protokolo("Malfermita: %s (%d eroj)" % (", ".join(vojoj)[:300], len(eroj)))
         self._analizi_fone(eroj)
@@ -858,6 +999,9 @@ class Tekstrekonilo:
         self.butono_rekoni.config(state="disabled")
         self.butono_redukti.config(state="disabled")
         self.butono_haltigi.config(state="normal")
+        self.eta_kalkulilo = EtaKalkulilo("OCR")
+        self._lasta_titola_ĝisdatigo = 0.0
+        self._agordi_titolon(self.eta_kalkulilo.ĝisdatigi(markitaj, paŭzita=False))
         self.var_stato.set("OCR de %d eroj…" % len(markitaj))
 
     def redukti_bildojn(self, nur_elektitaj=False):
@@ -891,6 +1035,9 @@ class Tekstrekonilo:
         self.butono_rekoni.config(state="disabled")
         self.butono_redukti.config(state="disabled")
         self.butono_haltigi.config(state="normal")
+        self.eta_kalkulilo = EtaKalkulilo("Redukto")
+        self._lasta_titola_ĝisdatigo = 0.0
+        self._agordi_titolon(self.eta_kalkulilo.ĝisdatigi(bildaj, paŭzita=False))
         self.var_stato.set("Reduktas bildojn de %d eroj (originaloj → originaloj/)…" % len(bildaj))
 
     def _redukto_fino(self, faritaj_eroj, faritaj_bildoj, eraroj, haltigita, resumo):
@@ -898,6 +1045,15 @@ class Tekstrekonilo:
         self.butono_redukti.config(state="normal")
         self.butono_haltigi.config(state="disabled")
         self.var_stato.set(resumo)
+        tuta = len(self.reduktisto.eroj) if self.reduktisto is not None else faritaj_eroj
+        self.eta_kalkulilo = None
+        if haltigita:
+            self._agordi_titolon("Tekstrekonilo — Redukto haltigita (%d/%d)" % (faritaj_eroj, tuta))
+        elif eraroj:
+            self._agordi_titolon("Tekstrekonilo — Redukto finita (%d/%d, %d %s)" % (
+                faritaj_eroj, tuta, eraroj, "eraro" if eraroj == 1 else "eraroj"))
+        else:
+            self._agordi_titolon("Tekstrekonilo — Redukto finita (%d/%d)" % (faritaj_eroj, tuta))
         if haltigita:
             return
         if self.var_sciigo.get():
@@ -926,6 +1082,15 @@ class Tekstrekonilo:
         self.butono_redukti.config(state="normal")
         self.butono_haltigi.config(state="disabled")
         self.var_stato.set(resumo)
+        tuta = len(self.planilo.eroj) if self.planilo is not None else faritaj
+        self.eta_kalkulilo = None
+        if haltigita:
+            self._agordi_titolon("Tekstrekonilo — Haltigita (%d/%d)" % (faritaj, tuta))
+        elif eraroj:
+            self._agordi_titolon("Tekstrekonilo — Finita (%d/%d, %d %s)" % (
+                faritaj, tuta, eraroj, "eraro" if eraroj == 1 else "eraroj"))
+        else:
+            self._agordi_titolon("Tekstrekonilo — Finita (%d/%d)" % (faritaj, tuta))
         if haltigita:
             return
         # La elektiloj estas legataj nur nun, do ili ŝanĝeblas dum la laboro.
@@ -988,6 +1153,11 @@ class Tekstrekonilo:
         self._ĝisdatigi_ĉion()
         self.radiko.after(200, self._prilabori_vicon)
 
+    def _agordi_titolon(self, titolo):
+        if titolo != self._lasta_titolo:
+            self._lasta_titolo = titolo
+            self.radiko.title(titolo)
+
     def _ĝisdatigi_ĉion(self):
         for e in self._ĝisdatigotaj:
             self._ĝisdatigi_vicon(e)
@@ -1000,6 +1170,14 @@ class Tekstrekonilo:
             pretaj = sum(1 for e in eroj if e.progreso >= 1.0 or e.stato == "ERARO")
             self.var_stato.set("%d/%d eroj · %d/%d paĝoj · CPU %d%%" % (
                 pretaj, len(eroj), int(faritaj), paĝoj, self.planilo.cpu))
+            if self.eta_kalkulilo is not None:
+                nun_m = time.monotonic()
+                kurantaj = list(self.planilo.kurantaj)
+                paŭzita = bool(kurantaj) and all(l.paŭzita for l in kurantaj)
+                titolo = self.eta_kalkulilo.ĝisdatigi(eroj, paŭzita=paŭzita, nun_mono=nun_m)
+                if nun_m - self._lasta_titola_ĝisdatigo >= 1.0 or paŭzita:
+                    self._lasta_titola_ĝisdatigo = nun_m
+                    self._agordi_titolon(titolo)
         elif self.reduktisto is not None and self.reduktisto.is_alive():
             eroj = self.reduktisto.eroj
             paĝoj = sum(e.paĝoj for e in eroj) or 1
@@ -1008,6 +1186,12 @@ class Tekstrekonilo:
             pretaj = sum(1 for e in eroj if e.progreso >= 1.0)
             self.var_stato.set("Reduktas: %d/%d eroj · %d/%d bildoj" % (
                 pretaj, len(eroj), int(faritaj), paĝoj))
+            if self.eta_kalkulilo is not None:
+                nun_m = time.monotonic()
+                titolo = self.eta_kalkulilo.ĝisdatigi(eroj, paŭzita=False, nun_mono=nun_m)
+                if nun_m - self._lasta_titola_ĝisdatigo >= 1.0:
+                    self._lasta_titola_ĝisdatigo = nun_m
+                    self._agordi_titolon(titolo)
         elif self.planilo is not None or self.reduktisto is not None:
             self.tuta_progreso["value"] = 1000
 
