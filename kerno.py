@@ -8,6 +8,7 @@ Kongrua kun Python 3.8.
 import collections
 import datetime
 import math
+import multiprocessing
 import os
 import re
 import shutil
@@ -2051,6 +2052,15 @@ def nova_pdf_pagxa_dosierujo(pdf):
     return eligo
 
 
+def _morti_kun_gepatro():
+    """En la ido (pdftocairo): ricevu SIGTERM se la laborista procezo mortas."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)   # PR_SET_PDEATHSIG
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _rastrumi_pdf_paĝon(pdf, p, r, mono, celo_sen_sufikso, halti=None):
     """Rulas pdftocairo por unu paĝo; kontrolas halti() dum ĝi laboras.
     Redonas (sukceso, mesaĝo)."""
@@ -2059,11 +2069,21 @@ def _rastrumi_pdf_paĝon(pdf, p, r, mono, celo_sen_sufikso, halti=None):
         komando.append("-mono")
     komando += ["-r", str(r), "-f", str(p), "-l", str(p), "-singlefile", pdf, celo_sen_sufikso]
     try:
-        proc = subprocess.Popen(komando, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(komando, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                preexec_fn=_morti_kun_gepatro)
     except OSError as e:
         return False, str(e)
     komenco = time.time()
+    gepatro = os.getppid()
     while proc.poll() is None:
+        if os.getppid() != gepatro:      # la laborista procezo estis mortigita
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            return False, "haltigita"
         if halti is not None and halti():
             proc.terminate()
             try:
@@ -2085,8 +2105,160 @@ def _rastrumi_pdf_paĝon(pdf, p, r, mono, celo_sen_sufikso, halti=None):
     return True, er
 
 
+# ---------------------------------------------------------------------------
+# Paraleleco de «Redukti bildojn» (pluraj procezoj, unu po kerno)
+# ---------------------------------------------------------------------------
+
+def redukto_kernoj(cpu_procento=None):
+    """Nombro da procezoj por «Redukti bildojn»: la kernoj de la CPU-glitilo
+    (NPROC × procento), almenaŭ 1; sen glitilo, ĉiuj kernoj."""
+    if cpu_procento is None:
+        return max(1, NPROC)
+    try:
+        return max(1, int(NPROC * float(cpu_procento) / 100.0))
+    except (TypeError, ValueError):
+        return max(1, NPROC)
+
+
+def _redukta_laboristo_preta():
+    """Ĉiu laboristo uzu nur unu fadenon interne (OpenCV), por ne superi la kernojn."""
+    try:
+        import cv2
+        cv2.setNumThreads(1)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+class _ParalelaRedukto:
+    """Procezaro (spawn) por redukti bildojn/paĝojn paralele. Se ĝi ne povas
+    kreiĝi, la vokanto laboras sinsekve."""
+
+    def __init__(self, n):
+        self.n = max(1, int(n))
+        self.pool = None
+        if self.n > 1:
+            try:
+                kunteksto = multiprocessing.get_context("spawn")
+                self.pool = kunteksto.Pool(self.n, initializer=_redukta_laboristo_preta)
+            except Exception:  # noqa: BLE001
+                self.pool = None
+
+    @property
+    def paralela(self):
+        return self.pool is not None
+
+    def ruli(self, funkcio, taskoj, halti, kiam_preta):
+        """Rulas funkcio(tasko) por ĉiu tasko; vokas kiam_preta(tasko, rezulto, escepto)
+        en la vokanta fadeno kiam ĉiu finiĝas. Ĉesas sendi novajn taskojn se halti().
+        Redonas True se haltigita."""
+        if not self.paralela:
+            for t in taskoj:
+                if halti():
+                    return True
+                try:
+                    kiam_preta(t, funkcio(t), None)
+                except Exception as exc:  # noqa: BLE001
+                    kiam_preta(t, None, exc)
+            return False
+        atendantaj = []
+        sekva = 0
+        taskoj = list(taskoj)
+        maks_en_vico = self.n + 2
+        while True:
+            if halti():
+                return True
+            while sekva < len(taskoj) and len(atendantaj) < maks_en_vico:
+                t = taskoj[sekva]
+                sekva += 1
+                atendantaj.append((t, self.pool.apply_async(funkcio, (t,))))
+            if not atendantaj:
+                break
+            restantaj = []
+            io_preta = False
+            for t, rez in atendantaj:
+                if rez.ready():
+                    io_preta = True
+                    try:
+                        kiam_preta(t, rez.get(), None)
+                    except Exception as exc:  # noqa: BLE001
+                        kiam_preta(t, None, exc)
+                else:
+                    restantaj.append((t, rez))
+            atendantaj = restantaj
+            if not io_preta:
+                time.sleep(0.1)
+        return False
+
+    def fermi(self, tuj=False):
+        if self.pool is None:
+            return
+        try:
+            if tuj:
+                self.pool.terminate()
+            else:
+                self.pool.close()
+            self.pool.join()
+        except Exception:  # noqa: BLE001
+            pass
+        self.pool = None
+
+
+def _tasko_redukti_surloke(tasko):
+    """Laboristo: reduktas unu bildon de dosierujo surloke. Redonas (stato, rezulto)."""
+    vojo, kw = tasko
+    try:
+        r = redukti_surloke(vojo, **kw)
+    except Exception as exc:  # noqa: BLE001
+        return "eraro", str(exc)
+    if r is None:
+        return "preterlasita", None
+    return "ok", r
+
+
+def _tasko_pdf_paĝo(tasko):
+    """Laboristo: rastrumas kaj reduktas unu PDF-paĝon en sian propran provizoran
+    dosierujon. Redonas dict kun la rezulto (ne ĵetas esceptojn)."""
+    (pdf, p, bazo, r, mono, tmp_paĝo, eligo, kw) = tasko
+    rezulto = {"p": p, "stato": "eraro", "eraro": "", "orig": 0, "nova": 0}
+    try:
+        os.makedirs(tmp_paĝo, exist_ok=True)
+        provizora = os.path.join(tmp_paĝo, bazo)
+        ok, mesaĝo = _rastrumi_pdf_paĝon(pdf, p, r, mono, provizora, None)
+        if not ok:
+            raise RuntimeError("rastrumado de paĝo %d: %s" % (p, mesaĝo))
+        fonto = provizora + ".png"
+        rez = redukti_bildon(fonto, tmp_paĝo, **kw)
+        reduktita = rez["eligo"]
+        from PIL import Image
+        with Image.open(reduktita) as im:
+            im.verify()
+        fina = os.path.join(eligo, os.path.basename(reduktita))
+        if os.path.exists(fina):
+            raise RuntimeError("%s jam ekzistas" % os.path.basename(fina))
+        shutil.move(reduktita, fina)
+        rezulto["stato"] = "ok"
+        rezulto["orig"] = rez["orig_bajtoj"]
+        rezulto["nova"] = os.path.getsize(fina)
+        rezulto["rez"] = {k: rez[k] for k in ("orig_dim", "nova_dim", "glifo_px", "modo",
+                                             "ŝpar_pct", "orig_bajtoj")}
+        rezulto["fonto"] = os.path.basename(fonto)
+        rezulto["fina"] = os.path.basename(fina)
+        rezulto["r"] = r
+        rezulto["mono"] = mono
+    except Exception as exc:  # noqa: BLE001
+        rezulto["eraro"] = str(exc)
+    finally:
+        shutil.rmtree(tmp_paĝo, ignore_errors=True)
+    return rezulto
+
+
 def redukti_pdf_al_bildoj(ero, protokolo, sciigi, halti=None,
-                          min_glifo=15.0, min_px=1500, maks_px=2800, kvalito=82):
+                          min_glifo=15.0, min_px=1500, maks_px=2800, kvalito=82,
+                          paralela=None):
     """Rastrumas la paĝojn de PDF-ero kaj konservas nur la reduktitajn bildojn en
     nova subdosierujo «<nomo>_paginas/» apud la PDF. Ne kreas «originaloj/» kaj
     ne tuŝas la PDF-on. Redonas (faritaj_paĝoj, eraroj, orig_bajtoj, novaj_bajtoj,
@@ -2117,61 +2289,58 @@ def redukti_pdf_al_bildoj(ero, protokolo, sciigi, halti=None,
     ero.progreso = 0.0
     ero.farita_paĝoj = 0
     sciigi(ero)
+    kunteksto = paralela if paralela is not None else _ParalelaRedukto(1)
+    propra = paralela is None
+    kw = dict(min_glifo=min_glifo, min_px=min_px, maks_px=maks_px, kvalito=kvalito)
+    taskoj = []
+    for p in range(1, np + 1):
+        r, mono = pdf_paĝa_distingivo(datumoj, p)
+        taskoj.append((pdf, p, "%s-%0*d" % (nom, larĝo, p), r, mono,
+                       os.path.join(tmp, "p%0*d" % (larĝo, p)), eligo, kw))
+    finitaj = set()
+
+    def preta(tasko, rez, exc):
+        nonlocal faritaj, eraroj, orig, nova
+        p = tasko[1]
+        finitaj.add(p)
+        if exc is not None or rez is None:
+            rez = {"stato": "eraro", "eraro": str(exc)}
+        if rez.get("stato") == "ok":
+            orig += rez["orig"]
+            nova += rez["nova"]
+            faritaj += 1
+            z = rez["rez"]
+            modo_etikedo = {"1": "1-bita PNG", "L": "griza L", "RGB": "kolora RGB"}[z["modo"]]
+            protokolo(
+                "[%s] p.%d (%d dpi%s) %s → %s · %dx%d → %dx%d (glifo %.1fpx, %s) · %.0f→%.0f KB (%+.0f%%)"
+                % (ero.nomo, p, rez["r"], ", mono" if rez["mono"] else "", rez["fonto"],
+                   rez["fina"],
+                   z["orig_dim"][0], z["orig_dim"][1], z["nova_dim"][0], z["nova_dim"][1],
+                   z["glifo_px"], modo_etikedo,
+                   z["orig_bajtoj"] / 1024.0, rez["nova"] / 1024.0,
+                   -z["ŝpar_pct"]))
+        else:
+            eraroj += 1
+            ero.eraro = rez.get("eraro", "")
+            protokolo("[%s] ERARO en paĝo %d: %s" % (ero.nomo, p, ero.eraro))
+        k = len(finitaj)
+        ero.farita_paĝoj = k
+        ero.progreso = k / float(np)
+        ero.stato = "reduktas %d/%d" % (k, np)
+        sciigi(ero)
+
     try:
-        for p in range(1, np + 1):
-            if halti is not None and halti():
-                haltigita = True
-                break
-            bazo = "%s-%0*d" % (nom, larĝo, p)
-            r, mono = pdf_paĝa_distingivo(datumoj, p)
-            provizora = os.path.join(tmp, bazo)
-            try:
-                ok, mesaĝo = _rastrumi_pdf_paĝon(pdf, p, r, mono, provizora, halti)
-                if not ok:
-                    if mesaĝo == "haltigita":
-                        haltigita = True
-                        break
-                    raise RuntimeError("rastrumado de paĝo %d: %s" % (p, mesaĝo))
-                fonto = provizora + ".png"
-                rez = redukti_bildon(fonto, tmp, min_glifo=min_glifo, min_px=min_px,
-                                     maks_px=maks_px, kvalito=kvalito)
-                reduktita = rez["eligo"]
-                from PIL import Image
-                with Image.open(reduktita) as im:
-                    im.verify()
-                fina = os.path.join(eligo, os.path.basename(reduktita))
-                if os.path.exists(fina):
-                    raise RuntimeError("%s jam ekzistas" % os.path.basename(fina))
-                shutil.move(reduktita, fina)
-                orig += rez["orig_bajtoj"]
-                nova += os.path.getsize(fina)
-                faritaj += 1
-                modo_etikedo = {"1": "1-bita PNG", "L": "griza L", "RGB": "kolora RGB"}[rez["modo"]]
-                protokolo(
-                    "[%s] p.%d (%d dpi%s) %s → %s · %dx%d → %dx%d (glifo %.1fpx, %s) · %.0f→%.0f KB (%+.0f%%)"
-                    % (ero.nomo, p, r, ", mono" if mono else "", os.path.basename(fonto),
-                       os.path.basename(fina),
-                       rez["orig_dim"][0], rez["orig_dim"][1], rez["nova_dim"][0], rez["nova_dim"][1],
-                       rez["glifo_px"], modo_etikedo,
-                       rez["orig_bajtoj"] / 1024.0, os.path.getsize(fina) / 1024.0,
-                       -rez["ŝpar_pct"]))
-            except Exception as exc:  # noqa: BLE001
-                eraroj += 1
-                ero.eraro = str(exc)
-                protokolo("[%s] ERARO en paĝo %d: %s" % (ero.nomo, p, exc))
-            finally:
-                # neniam lasu rastrumitajn originalojn aŭ duonfinitajn dosierojn
-                for d in os.listdir(tmp):
-                    try:
-                        os.remove(os.path.join(tmp, d))
-                    except OSError:
-                        pass
-            ero.farita_paĝoj = p
-            ero.progreso = p / float(np)
-            ero.stato = "reduktas %d/%d" % (p, np)
-            sciigi(ero)
+        haltigita = kunteksto.ruli(_tasko_pdf_paĝo, taskoj,
+                                   halti if halti is not None else (lambda: False), preta)
+        if haltigita or propra:
+            kunteksto.fermi(tuj=haltigita)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        if haltigita:
+            # laboristoj mortigitaj: forigu provizorajn dosierujojn .redukto_* restintajn
+            for d in os.listdir(eligo) if os.path.isdir(eligo) else []:
+                if d.startswith(".redukto_"):
+                    shutil.rmtree(os.path.join(eligo, d), ignore_errors=True)
 
     if haltigita:
         ero.stato = "haltigita (%d/%d)" % (faritaj, np)
@@ -2205,9 +2374,10 @@ class Reduktisto(threading.Thread):
     """Fona fadeno kiu reduktas la bildojn de la elektitaj eroj en <dosierujo>/reduktitaj/."""
 
     def __init__(self, eroj, protokolo, sciigi, fine,
-                 min_glifo=15.0, min_px=1500, maks_px=2800, kvalito=82):
+                 min_glifo=15.0, min_px=1500, maks_px=2800, kvalito=82, kernoj=None):
         super().__init__(daemon=True)
         self.eroj = list(eroj)
+        self.kernoj = max(1, int(kernoj)) if kernoj else max(1, NPROC)
         self.protokolo = protokolo
         self.sciigi = sciigi
         self.fine = fine
@@ -2228,6 +2398,10 @@ class Reduktisto(threading.Thread):
         tuta_orig = 0
         tuta_nova = 0
         eligaj_dosierujoj = []
+        paralela = _ParalelaRedukto(self.kernoj)
+        self.protokolo("Reduktado per %d procezoj%s" % (
+            paralela.n if paralela.paralela else 1,
+            "" if paralela.paralela else " (sinsekve)"), kruda=True)
 
         if any(e.speco == "pdf" for e in self.eroj):
             self.protokolo("==== REDUKTADO KOMENCITA: %d eroj (bildaj dosierujoj: kunpremitaj restas "
@@ -2265,7 +2439,7 @@ class Reduktisto(threading.Thread):
                 f, er, o, n, eligo, halt = redukti_pdf_al_bildoj(
                     ero, self.protokolo, self.sciigi, halti=lambda: self._haltigi,
                     min_glifo=self.min_glifo, min_px=self.min_px,
-                    maks_px=self.maks_px, kvalito=self.kvalito)
+                    maks_px=self.maks_px, kvalito=self.kvalito, paralela=paralela)
                 faritaj_bildoj += f
                 eraroj += er
                 tuta_orig += o
@@ -2300,25 +2474,28 @@ class Reduktisto(threading.Thread):
             ero.farita_paĝoj = 0
             self.sciigi(ero)
 
-            for idx, vojo in enumerate(bildoj, 1):
-                if self._haltigi:
-                    ero.stato = "haltigita (%d/%d)" % (idx - 1, len(bildoj))
-                    self.sciigi(ero)
-                    break
-                try:
-                    r = redukti_surloke(
-                        vojo, min_glifo=self.min_glifo,
-                        min_px=self.min_px, maks_px=self.maks_px, kvalito=self.kvalito
-                    )
-                    if r is None:
-                        preterlasitaj += 1
-                        self.protokolo("[%s] %s preterlasita: la originalo jam estas en %s/"
-                                       % (ero.nomo, os.path.basename(vojo),
-                                          ORIGINALOJ_SUBDOSIERUJO))
-                        ero.farita_paĝoj = idx
-                        ero.progreso = idx / float(len(bildoj))
-                        self.sciigi(ero)
-                        continue
+            stato_bildoj = {"finitaj": 0}
+            kw = dict(min_glifo=self.min_glifo, min_px=self.min_px,
+                      maks_px=self.maks_px, kvalito=self.kvalito)
+
+            def preta_bildo(tasko, rez, exc, ero=ero, bildoj=bildoj):
+                nonlocal preterlasitaj, tuta_orig, tuta_nova, faritaj_bildoj, eraroj
+                nonlocal ero_orig, ero_nova, ero_eraroj
+                vojo = tasko[0]
+                if exc is not None or rez is None:
+                    rez = ("eraro", str(exc))
+                stato_r, r = rez
+                if stato_r == "preterlasita":
+                    preterlasitaj += 1
+                    self.protokolo("[%s] %s preterlasita: la originalo jam estas en %s/"
+                                   % (ero.nomo, os.path.basename(vojo),
+                                      ORIGINALOJ_SUBDOSIERUJO))
+                elif stato_r == "eraro":
+                    ero_eraroj += 1
+                    eraroj += 1
+                    ero.eraro = r
+                    self.protokolo("[%s] ERARO en %s: %s" % (ero.nomo, os.path.basename(vojo), r))
+                else:
                     ero_orig += r["orig_bajtoj"]
                     ero_nova += r["novaj_bajtoj"]
                     tuta_orig += r["orig_bajtoj"]
@@ -2333,14 +2510,22 @@ class Reduktisto(threading.Thread):
                            r["orig_bajtoj"] / 1024.0, r["novaj_bajtoj"] / 1024.0,
                            -r["ŝpar_pct"])
                     )
-                except Exception as exc:  # noqa: BLE001
-                    ero_eraroj += 1
-                    eraroj += 1
-                    ero.eraro = str(exc)
-                    self.protokolo("[%s] ERARO en %s: %s" % (ero.nomo, os.path.basename(vojo), exc))
-                ero.farita_paĝoj = idx
-                ero.progreso = idx / float(len(bildoj))
-                ero.stato = "reduktas %d/%d" % (idx, len(bildoj))
+                stato_bildoj["finitaj"] += 1
+                k = stato_bildoj["finitaj"]
+                ero.farita_paĝoj = k
+                ero.progreso = k / float(len(bildoj))
+                ero.stato = "reduktas %d/%d" % (k, len(bildoj))
+                self.sciigi(ero)
+
+            halt_bildoj = paralela.ruli(
+                _tasko_redukti_surloke, [(v, kw) for v in bildoj],
+                lambda: self._haltigi, preta_bildo)
+            if halt_bildoj:
+                paralela.fermi(tuj=True)
+                for d in os.listdir(ero.vojo):
+                    if d.startswith(".redukto_"):
+                        shutil.rmtree(os.path.join(ero.vojo, d), ignore_errors=True)
+                ero.stato = "haltigita (%d/%d)" % (stato_bildoj["finitaj"], len(bildoj))
                 self.sciigi(ero)
 
             analizi_bildojn(ero)   # dosiernomoj eble ŝanĝiĝis (.jpg → .png)
@@ -2361,6 +2546,7 @@ class Reduktisto(threading.Thread):
                        ero_nova / (1024.0 * 1024.0), sxpar_ero)
                 )
 
+        paralela.fermi(tuj=self._haltigi)
         malmarkitaj = 0
         for e in atendantaj:
             if ero_prokrastita_pro_malmarko(e):

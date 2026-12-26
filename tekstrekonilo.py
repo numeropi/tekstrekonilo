@@ -1178,7 +1178,8 @@ class Tekstrekonilo:
         self.reduktisto = kerno.Reduktisto(
             bildaj, self.protokolo,
             sciigi=lambda e: self.vico.put(("ero", e)),
-            fine=lambda *a: self.vico.put(("redukto_fino",) + a))
+            fine=lambda *a: self.vico.put(("redukto_fino",) + a),
+            kernoj=kerno.redukto_kernoj(int(round(self.var_cpu.get() / 5.0) * 5)))
         self.reduktisto.start()
         self._ŝalti_butonojn(False)
         self.eta_kalkulilo = EtaKalkulilo("Redukto")
