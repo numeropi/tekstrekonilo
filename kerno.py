@@ -240,6 +240,9 @@ class Ero:
         self.eraro = ""
         self.pdfa = ""
         self.iid = None
+        self.bajtoj_antaŭ = None     # grandeco antaŭ OCR/redukto (bajtoj)
+        self.bajtoj_post = None      # grandeco post OCR/redukto (bajtoj)
+        self.redukta_dosierujo = ""  # PDF: subdosierujo <nomo>_paginas/ kun la reduktitaj bildoj
 
     # Tekstoj por la kolumnoj de la listo
     def teksto_bildoj(self):
@@ -357,6 +360,82 @@ def analizi_bildojn(ero):
     ero.markita = True
 
 
+
+# ---------------------------------------------------------------------------
+# Grandecoj «Antaŭ (MB)» / «Post (MB)» por la listo
+# ---------------------------------------------------------------------------
+
+def _bildaj_bajtoj(dosierujo):
+    """Sumo de la bildoj rekte en dosierujo (sen subdosierujoj kiel originaloj/)."""
+    tuta = 0
+    try:
+        nomoj = os.listdir(dosierujo)
+    except OSError:
+        return None
+    for d in nomoj:
+        p = os.path.join(dosierujo, d)
+        if d.lower().endswith(BILDAJ_SUFIKSOJ) and os.path.isfile(p):
+            try:
+                tuta += os.path.getsize(p)
+            except OSError:
+                pass
+    return tuta
+
+
+def kalkuli_bajtojn_antaŭ(ero):
+    """PDF: grandeco de la PDF; bilda dosierujo: sumo de ĝiaj bildoj (sen originaloj/)."""
+    if ero.speco == "pdf":
+        try:
+            return os.path.getsize(ero.vojo)
+        except OSError:
+            return None
+    return _bildaj_bajtoj(ero.vojo)
+
+
+def kalkuli_bajtojn_post_redukto(ero):
+    """Post «Redukti bildojn»: bilda dosierujo → bildoj restantaj en ĝi (sen originaloj/);
+    PDF → bildoj en la kreita <nomo>_paginas/."""
+    if ero.speco == "pdf":
+        if ero.redukta_dosierujo and os.path.isdir(ero.redukta_dosierujo):
+            return _bildaj_bajtoj(ero.redukta_dosierujo)
+        return None
+    return _bildaj_bajtoj(ero.vojo)
+
+
+def kalkuli_bajtojn_post_ocr(ero):
+    """Post «Rekoni OCR»: grandeco de la rezulta PDF (ero.eligo)."""
+    if ero.eligo and os.path.isfile(ero.eligo):
+        try:
+            return os.path.getsize(ero.eligo)
+        except OSError:
+            return None
+    return None
+
+
+def teksto_mb(bajtoj):
+    if bajtoj is None:
+        return "—"
+    mb = bajtoj / (1024.0 * 1024.0)
+    if mb >= 1.0:
+        return "%.1f MB" % mb
+    if bajtoj == 0:
+        return "0 MB"
+    if mb >= 0.01:
+        return "%.2f MB" % mb
+    return "%.3f MB" % mb
+
+
+def resumo_mb(eroj):
+    """«Antaŭ X MB → Post Y MB» por la eroj kiuj havas ambaŭ valorojn."""
+    kun = [e for e in eroj if e.bajtoj_antaŭ is not None and e.bajtoj_post is not None]
+    if not kun:
+        return ""
+    a = sum(e.bajtoj_antaŭ for e in kun)
+    p = sum(e.bajtoj_post for e in kun)
+    ŝpar = 100.0 * (1.0 - p / float(a)) if a else 0.0
+    return "Antaŭ %s → Post %s (%+.1f%%)" % (teksto_mb(a), teksto_mb(p), -ŝpar)
+
+
 def analizi(ero, eliga_dosierujo):
     try:
         if ero.speco == "pdf":
@@ -366,7 +445,10 @@ def analizi(ero, eliga_dosierujo):
     except Exception as e:      # ne lasu unu malbonan dosieron haltigi ĉion
         ero.eraro = "analizo: %s" % e
     ero.eligo = kalkuli_eligon(ero, eliga_dosierujo)
+    ero.bajtoj_antaŭ = kalkuli_bajtojn_antaŭ(ero)
     if os.path.exists(ero.eligo) and os.path.abspath(ero.eligo) != os.path.abspath(ero.vojo):
+        if ero.bajtoj_post is None and not ero.redukta_dosierujo:
+            ero.bajtoj_post = kalkuli_bajtojn_post_ocr(ero)   # OCR-eligo jam ekzistas
         ero.eligo_dato = datetime.datetime.fromtimestamp(
             os.path.getmtime(ero.eligo)).strftime("%Y-%m-%d %H:%M")
         ero.markita = False
@@ -888,7 +970,10 @@ class Laboro(threading.Thread):
         ero.farita_paĝoj = ero.paĝoj
         ero.stato = "farita" + (" · " + ero.pdfa if ero.pdfa else "")
         ero.eligo_dato = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        self.protokolo("[%s] FARITA en %s → %s" % (ero.nomo, daŭro_teksto(daŭro), ero.eligo))
+        ero.bajtoj_post = kalkuli_bajtojn_post_ocr(ero)
+        self.protokolo("[%s] FARITA en %s → %s (Antaŭ %s → Post %s)"
+                       % (ero.nomo, daŭro_teksto(daŭro), ero.eligo,
+                          teksto_mb(ero.bajtoj_antaŭ), teksto_mb(ero.bajtoj_post)))
 
 
 # ---------------------------------------------------------------------------
@@ -1328,6 +1413,225 @@ def redukti_surloke(fonto, **kw):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------------
+# PDF → subdosierujo kun reduktitaj paĝobildoj (sen «originaloj/»)
+# ---------------------------------------------------------------------------
+# La paĝoj estas rastrumitaj same kiel la Thunar-ago «pdf-exportar-paginas.sh»:
+# distingivo de ĉiu paĝo = la plej granda ppi de ĝiaj bildoj (defaŭlte 300,
+# inter 72 kaj 1200); paĝo, kies ĉiuj bildoj estas 1-bitaj, estas rastrumita
+# per «pdftocairo -mono». Ĉiu paĝo estas rastrumita en provizoran dosierujon,
+# reduktita per redukti_bildon() (la sama redukto kiel por bildaj dosierujoj)
+# kaj la rastrumita originalo estas tuj forigita.
+
+PDF_PAGXOJ_SUFIKSO = "_paginas"
+PDF_DEFAŬLTA_PPI = 300
+PDF_MIN_PPI = 72
+PDF_MAKS_PPI = 1200
+
+
+def pdf_paĝaj_distingivoj(vojo):
+    """Redonas {paĝo: (ppi, mono)} laŭ «pdfimages -list» (kiel pdf-exportar-paginas.sh)."""
+    _, el, _ = ruli(["pdfimages", "-list", vojo], 900)
+    datumoj = {}
+    for linio in el.splitlines()[2:]:
+        k = linio.split()
+        if len(k) < 14:
+            continue
+        try:
+            p, w, h, bpc = int(k[0]), int(k[3]), int(k[4]), int(k[7])
+            ppi = max(float(k[12]), float(k[13]))
+        except ValueError:
+            continue
+        d = datumoj.setdefault(p, [0.0, 0, 0])
+        d[1] += 1
+        if bpc == 1:
+            d[2] += 1
+        if w >= 40 and h >= 40:
+            d[0] = max(d[0], ppi)
+    return {p: (d[0], d[1] > 0 and d[1] == d[2]) for p, d in datumoj.items()}
+
+
+def pdf_paĝa_distingivo(datumoj, p):
+    ppi, mono = datumoj.get(p, (0.0, False))
+    r = int(ppi + 0.5) if ppi > 0 else PDF_DEFAŬLTA_PPI
+    return max(PDF_MIN_PPI, min(PDF_MAKS_PPI, r)), mono
+
+
+def pdf_nombro_da_paĝoj(vojo):
+    _, el, _ = ruli(["pdfinfo", vojo], 60)
+    for linio in el.splitlines():
+        if linio.startswith("Pages:"):
+            try:
+                return int(linio.split(":", 1)[1].strip())
+            except ValueError:
+                return 0
+    return 0
+
+
+def nova_pdf_pagxa_dosierujo(pdf):
+    """Kreas kaj redonas «<nomo>_paginas/» apud la PDF; se ĝi jam ekzistas,
+    uzas «<nomo>_paginas_2/», «_3»… (neniam superskribas ekzistantan dosierujon)."""
+    dos = os.path.dirname(os.path.abspath(pdf))
+    nom = os.path.splitext(os.path.basename(pdf))[0]
+    eligo = os.path.join(dos, nom + PDF_PAGXOJ_SUFIKSO)
+    k = 2
+    while os.path.exists(eligo):
+        eligo = os.path.join(dos, "%s%s_%d" % (nom, PDF_PAGXOJ_SUFIKSO, k))
+        k += 1
+    os.makedirs(eligo)
+    return eligo
+
+
+def _rastrumi_pdf_paĝon(pdf, p, r, mono, celo_sen_sufikso, halti=None):
+    """Rulas pdftocairo por unu paĝo; kontrolas halti() dum ĝi laboras.
+    Redonas (sukceso, mesaĝo)."""
+    komando = ["pdftocairo", "-png"]
+    if mono:
+        komando.append("-mono")
+    komando += ["-r", str(r), "-f", str(p), "-l", str(p), "-singlefile", pdf, celo_sen_sufikso]
+    try:
+        proc = subprocess.Popen(komando, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        return False, str(e)
+    komenco = time.time()
+    while proc.poll() is None:
+        if halti is not None and halti():
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            return False, "haltigita"
+        if time.time() - komenco > 1800:
+            proc.kill()
+            proc.wait()
+            return False, "tempolimo superita"
+        time.sleep(0.15)
+    er = proc.stderr.read().decode("utf-8", "replace").strip()
+    if proc.returncode != 0:
+        return False, er or "pdftocairo eliris kun kodo %d" % proc.returncode
+    if not os.path.isfile(celo_sen_sufikso + ".png") or os.path.getsize(celo_sen_sufikso + ".png") == 0:
+        return False, er or "la rastrumita paĝo ne kreiĝis"
+    return True, er
+
+
+def redukti_pdf_al_bildoj(ero, protokolo, sciigi, halti=None,
+                          min_glifo=15.0, min_px=1500, maks_px=2800, kvalito=82):
+    """Rastrumas la paĝojn de PDF-ero kaj konservas nur la reduktitajn bildojn en
+    nova subdosierujo «<nomo>_paginas/» apud la PDF. Ne kreas «originaloj/» kaj
+    ne tuŝas la PDF-on. Redonas (faritaj_paĝoj, eraroj, orig_bajtoj, novaj_bajtoj,
+    eliga_dosierujo, haltigita)."""
+    pdf = ero.vojo
+    np = ero.paĝoj or pdf_nombro_da_paĝoj(pdf)
+    if np <= 0:
+        ero.stato = "ERARO"
+        ero.eraro = "ne eblas legi la nombron da paĝoj"
+        protokolo("[%s] ERARO: %s" % (ero.nomo, ero.eraro))
+        sciigi(ero)
+        return 0, 1, 0, 0, "", False
+    ero.paĝoj = np
+    datumoj = pdf_paĝaj_distingivoj(pdf)
+    eligo = nova_pdf_pagxa_dosierujo(pdf)
+    ero.redukta_dosierujo = eligo
+    nom = os.path.splitext(os.path.basename(pdf))[0]
+    larĝo = len(str(np))
+    protokolo("[%s] PDF → %s/ (nur reduktitaj bildoj, sen originaloj/)"
+              % (ero.nomo, eligo))
+    tmp = tempfile.mkdtemp(prefix=".redukto_pdf_", dir=eligo)
+    faritaj = 0
+    eraroj = 0
+    orig = 0
+    nova = 0
+    haltigita = False
+    ero.stato = "reduktas 0/%d" % np
+    ero.progreso = 0.0
+    ero.farita_paĝoj = 0
+    sciigi(ero)
+    try:
+        for p in range(1, np + 1):
+            if halti is not None and halti():
+                haltigita = True
+                break
+            bazo = "%s-%0*d" % (nom, larĝo, p)
+            r, mono = pdf_paĝa_distingivo(datumoj, p)
+            provizora = os.path.join(tmp, bazo)
+            try:
+                ok, mesaĝo = _rastrumi_pdf_paĝon(pdf, p, r, mono, provizora, halti)
+                if not ok:
+                    if mesaĝo == "haltigita":
+                        haltigita = True
+                        break
+                    raise RuntimeError("rastrumado de paĝo %d: %s" % (p, mesaĝo))
+                fonto = provizora + ".png"
+                rez = redukti_bildon(fonto, tmp, min_glifo=min_glifo, min_px=min_px,
+                                     maks_px=maks_px, kvalito=kvalito)
+                reduktita = rez["eligo"]
+                from PIL import Image
+                with Image.open(reduktita) as im:
+                    im.verify()
+                fina = os.path.join(eligo, os.path.basename(reduktita))
+                if os.path.exists(fina):
+                    raise RuntimeError("%s jam ekzistas" % os.path.basename(fina))
+                shutil.move(reduktita, fina)
+                orig += rez["orig_bajtoj"]
+                nova += os.path.getsize(fina)
+                faritaj += 1
+                modo_etikedo = {"1": "1-bita PNG", "L": "griza L", "RGB": "kolora RGB"}[rez["modo"]]
+                protokolo(
+                    "[%s] p.%d (%d dpi%s) %s → %s · %dx%d → %dx%d (glifo %.1fpx, %s) · %.0f→%.0f KB (%+.0f%%)"
+                    % (ero.nomo, p, r, ", mono" if mono else "", os.path.basename(fonto),
+                       os.path.basename(fina),
+                       rez["orig_dim"][0], rez["orig_dim"][1], rez["nova_dim"][0], rez["nova_dim"][1],
+                       rez["glifo_px"], modo_etikedo,
+                       rez["orig_bajtoj"] / 1024.0, os.path.getsize(fina) / 1024.0,
+                       -rez["ŝpar_pct"]))
+            except Exception as exc:  # noqa: BLE001
+                eraroj += 1
+                ero.eraro = str(exc)
+                protokolo("[%s] ERARO en paĝo %d: %s" % (ero.nomo, p, exc))
+            finally:
+                # neniam lasu rastrumitajn originalojn aŭ duonfinitajn dosierojn
+                for d in os.listdir(tmp):
+                    try:
+                        os.remove(os.path.join(tmp, d))
+                    except OSError:
+                        pass
+            ero.farita_paĝoj = p
+            ero.progreso = p / float(np)
+            ero.stato = "reduktas %d/%d" % (p, np)
+            sciigi(ero)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    if haltigita:
+        ero.stato = "haltigita (%d/%d)" % (faritaj, np)
+        if faritaj == 0 and eraroj == 0:
+            try:
+                os.rmdir(eligo)
+            except OSError:
+                pass
+    elif eraroj:
+        ero.stato = "reduktita kun %d eraroj" % eraroj
+    else:
+        ero.progreso = 1.0
+        pdf_bajtoj = os.path.getsize(pdf)
+        ero.stato = "reduktita (PDF %.1f→%.1f MB)" % (
+            pdf_bajtoj / (1024.0 * 1024.0), nova / (1024.0 * 1024.0))
+    if os.path.isdir(eligo):
+        ero.bajtoj_post = kalkuli_bajtojn_post_redukto(ero)
+    else:
+        ero.redukta_dosierujo = ""
+    sciigi(ero)
+    if not haltigita:
+        pdf_bajtoj = os.path.getsize(pdf)
+        protokolo("[%s] FARITA · %d/%d paĝoj en %s · PDF %.2f MB → bildoj %.2f MB%s"
+                  % (ero.nomo, faritaj, np, eligo, pdf_bajtoj / (1024.0 * 1024.0),
+                     nova / (1024.0 * 1024.0),
+                     (" · %d eraroj" % eraroj) if eraroj else ""))
+    return faritaj, eraroj, orig, nova, eligo, haltigita
+
+
 class Reduktisto(threading.Thread):
     """Fona fadeno kiu reduktas la bildojn de la elektitaj eroj en <dosierujo>/reduktitaj/."""
 
@@ -1356,13 +1660,37 @@ class Reduktisto(threading.Thread):
         tuta_nova = 0
         eligaj_dosierujoj = []
 
-        self.protokolo("==== REDUKTADO KOMENCITA: %d eroj (kunpremitaj restas surloke, "
-                       "originaloj → %s/) ====" % (len(self.eroj), ORIGINALOJ_SUBDOSIERUJO))
+        if any(e.speco == "pdf" for e in self.eroj):
+            self.protokolo("==== REDUKTADO KOMENCITA: %d eroj (bildaj dosierujoj: kunpremitaj restas "
+                           "surloke, originaloj → %s/; PDF-oj: reduktitaj paĝoj en <nomo>%s/, "
+                           "sen originaloj) ====" % (len(self.eroj), ORIGINALOJ_SUBDOSIERUJO,
+                                                     PDF_PAGXOJ_SUFIKSO))
+        else:
+            self.protokolo("==== REDUKTADO KOMENCITA: %d eroj (kunpremitaj restas surloke, "
+                           "originaloj → %s/) ====" % (len(self.eroj), ORIGINALOJ_SUBDOSIERUJO))
         preterlasitaj = 0
 
         for ero in self.eroj:
             if self._haltigi:
                 break
+            ero.bajtoj_antaŭ = kalkuli_bajtojn_antaŭ(ero)
+            ero.bajtoj_post = None
+            if ero.speco == "pdf":
+                f, er, o, n, eligo, halt = redukti_pdf_al_bildoj(
+                    ero, self.protokolo, self.sciigi, halti=lambda: self._haltigi,
+                    min_glifo=self.min_glifo, min_px=self.min_px,
+                    maks_px=self.maks_px, kvalito=self.kvalito)
+                faritaj_bildoj += f
+                eraroj += er
+                tuta_orig += o
+                tuta_nova += n
+                if eligo and os.path.isdir(eligo):
+                    eligaj_dosierujoj.append(eligo)
+                if not halt and not er and f:
+                    faritaj_eroj += 1
+                if halt:
+                    break
+                continue
             if os.path.basename(ero.vojo.rstrip("/")) in (REDUKTITAJ_SUBDOSIERUJO,
                                                           ORIGINALOJ_SUBDOSIERUJO):
                 ero.stato = "preterlasita (jam reduktitaj)"
@@ -1430,6 +1758,7 @@ class Reduktisto(threading.Thread):
                 self.sciigi(ero)
 
             analizi_bildojn(ero)   # dosiernomoj eble ŝanĝiĝis (.jpg → .png)
+            ero.bajtoj_post = kalkuli_bajtojn_post_redukto(ero)
             if not self._haltigi:
                 if ero_eraroj:
                     ero.stato = "reduktita kun %d eraroj" % ero_eraroj
@@ -1447,14 +1776,29 @@ class Reduktisto(threading.Thread):
                 )
 
         sxpar_tuta = 100.0 * (1.0 - tuta_nova / float(tuta_orig)) if tuta_orig else 0.0
-        resumo = ("Reduktado %s en %s: %d bildoj (%d eroj), %.2f → %.2f MB (-%.1f%%), "
-                  "%d preterlasitaj (jam en originaloj/), %d eraroj"
-                  % ("haltigita" if self._haltigi else "FINITA",
-                     daŭro_teksto(time.time() - komenco),
-                     faritaj_bildoj, faritaj_eroj,
-                     tuta_orig / (1024.0 * 1024.0), tuta_nova / (1024.0 * 1024.0),
-                     sxpar_tuta, preterlasitaj, eraroj))
+        if any(e.speco == "pdf" for e in self.eroj) and not any(e.speco != "pdf" for e in self.eroj):
+            resumo = ("Reduktado %s en %s: %d paĝoj (%d PDF), rastrumitaj %.2f → reduktitaj %.2f MB "
+                      "(-%.1f%%), %d eraroj"
+                      % ("haltigita" if self._haltigi else "FINITA",
+                         daŭro_teksto(time.time() - komenco),
+                         faritaj_bildoj, faritaj_eroj,
+                         tuta_orig / (1024.0 * 1024.0), tuta_nova / (1024.0 * 1024.0),
+                         sxpar_tuta, eraroj))
+        else:
+            resumo = ("Reduktado %s en %s: %d bildoj (%d eroj), %.2f → %.2f MB (-%.1f%%), "
+                      "%d preterlasitaj (jam en originaloj/), %d eraroj"
+                      % ("haltigita" if self._haltigi else "FINITA",
+                         daŭro_teksto(time.time() - komenco),
+                         faritaj_bildoj, faritaj_eroj,
+                         tuta_orig / (1024.0 * 1024.0), tuta_nova / (1024.0 * 1024.0),
+                         sxpar_tuta, preterlasitaj, eraroj))
+        mb = resumo_mb(self.eroj)
+        if mb:
+            resumo += " · " + mb
         self.protokolo("==== %s ====" % resumo)
         if len(eligaj_dosierujoj) == 1:
-            self.protokolo("Originaloj: %s" % eligaj_dosierujoj[0])
+            if all(e.speco == "pdf" for e in self.eroj):
+                self.protokolo("Reduktitaj bildoj: %s" % eligaj_dosierujoj[0])
+            else:
+                self.protokolo("Originaloj: %s" % eligaj_dosierujoj[0])
         self.fine(faritaj_eroj, faritaj_bildoj, eraroj, self._haltigi, resumo)

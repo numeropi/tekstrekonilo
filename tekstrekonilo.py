@@ -43,6 +43,8 @@ KOLUMNOJ = (
     ("lingvoj", "Lingvoj", 110),
     ("progreso", "Progreso", 220),
     ("stato", "Stato", 200),
+    ("antaŭ", "Antaŭ (MB)", 85),
+    ("post", "Post (MB)", 85),
 )
 
 
@@ -218,7 +220,7 @@ class Tekstrekonilo:
         self.radiko = radiko
         self._lasta_titolo = BAZA_TITOLO
         radiko.title(BAZA_TITOLO)
-        radiko.geometry("1350x820")
+        radiko.geometry("1480x820")
         radiko.minsize(900, 560)
 
         self.eroj = []
@@ -372,12 +374,17 @@ class Tekstrekonilo:
             self.arbo.heading(nomo, text=titolo)
             self.arbo.column(nomo, width=larĝo, minwidth=30,
                              stretch=nomo in ("nomo", "ocr", "stato"),
-                             anchor="center" if nomo in ("marko", "paĝoj", "speco") else "w")
+                             anchor="e" if nomo in ("antaŭ", "post") else
+                             ("center" if nomo in ("marko", "paĝoj", "speco") else "w"))
         rul = ttk.Scrollbar(kadro, orient="vertical", command=self.arbo.yview)
         self.rul_listo = rul
-        self.arbo.configure(yscrollcommand=rul.set)
-        self.arbo.pack(side="left", fill="both", expand=True)
-        rul.pack(side="right", fill="y")
+        rulx = ttk.Scrollbar(kadro, orient="horizontal", command=self.arbo.xview)
+        self.arbo.configure(yscrollcommand=rul.set, xscrollcommand=rulx.set)
+        kadro.rowconfigure(0, weight=1)
+        kadro.columnconfigure(0, weight=1)
+        self.arbo.grid(row=0, column=0, sticky="nsew")
+        rul.grid(row=0, column=1, sticky="ns")
+        rulx.grid(row=1, column=0, sticky="ew")
         self.arbo.tag_configure("malmarkita", foreground="#888888")
         self.arbo.tag_configure("laboras", background="#e8f0ff")
         self.arbo.tag_configure("farita", background="#e6f6e6")
@@ -808,7 +815,9 @@ class Tekstrekonilo:
         stato = e.stato + (" — " + e.eraro if e.eraro else "")
         return ("☑" if e.markita else "☐", e.nomo, "PDF" if e.speco == "pdf" else "bildoj",
                 e.paĝoj or "", e.teksto_bildoj() if e.klaso else "",
-                e.teksto_ocr() if e.klaso else "", lingvoj, progreso, stato)
+                e.teksto_ocr() if e.klaso else "", lingvoj, progreso, stato,
+                kerno.teksto_mb(e.bajtoj_antaŭ) if e.bajtoj_antaŭ is not None else "",
+                kerno.teksto_mb(e.bajtoj_post))
 
     def _ĝisdatigi_vicon(self, e):
         if not e.iid or not self.arbo.exists(e.iid):
@@ -984,6 +993,8 @@ class Tekstrekonilo:
             return
         for e in markitaj:
             e.eligo = kerno.kalkuli_eligon(e, self.eliga_dosierujo())
+            e.bajtoj_antaŭ = kerno.kalkuli_bajtojn_antaŭ(e)
+            e.bajtoj_post = None
             e.stato, e.progreso, e.farita_paĝoj, e.eraro = "atendas", 0.0, 0, ""
             self._ĝisdatigi_vicon(e)
         self.protokolo("tail -f %s" % self.protokolo.vojo)
@@ -1007,22 +1018,43 @@ class Tekstrekonilo:
     def redukti_bildojn(self, nur_elektitaj=False):
         if self._laboras():
             return
-        fonto = self._elektitaj() if nur_elektitaj else [e for e in self.eroj if e.markita]
-        bildaj = [e for e in fonto if e.speco == "bildoj"]
+        if nur_elektitaj:
+            fonto = self._elektitaj()
+        else:
+            fonto = [e for e in self.eroj if e.markita]
+            # PDF-oj kun teksta tavolo ne estas markitaj defaŭlte: se la uzanto
+            # elektis (reliefigis) PDF-ojn en la listo, inkluzivu ilin ankaŭ.
+            for e in self._elektitaj():
+                if e.speco == "pdf" and not any(e is f for f in fonto):
+                    fonto.append(e)
+        bildaj = [e for e in fonto if e.speco in ("bildoj", "pdf")]
         if not bildaj:
             messagebox.showinfo(
                 "Redukti bildojn",
-                "Neniu dosierujo kun bildoj estas %s.\n\n"
-                "Malfermu dosierujon kun bildoj (menuo «Malfermi») aŭ trenu ĝin en la liston."
+                "Neniu dosierujo kun bildoj nek PDF estas %s.\n\n"
+                "Malfermu dosierujon kun bildoj aŭ PDF-ojn (menuo «Malfermi») aŭ trenu ilin "
+                "en la liston. PDF-ojn vi ankaŭ povas elekti en la listo aŭ uzi la dekstran klakon."
                 % ("elektita" if nur_elektitaj else "markita"))
             return
+        n_pdf = sum(1 for e in bildaj if e.speco == "pdf")
+        n_dos = len(bildaj) - n_pdf
+        teksto = ""
+        if n_dos:
+            teksto += ("Dosierujoj kun bildoj (%d):\n"
+                       "• La kunpremitaj bildoj restos en la sama dosierujo.\n"
+                       "• La originaloj estos movitaj al la subdosierujo «originaloj/».\n"
+                       "• Bildoj kies originalo jam estas en «originaloj/» estos preterlasitaj.\n\n"
+                       % n_dos)
+        if n_pdf:
+            teksto += ("PDF-oj (%d):\n"
+                       "• Por ĉiu PDF kreiĝos subdosierujo «<nomo>_paginas/» apud ĝi, kun la "
+                       "reduktitaj paĝobildoj.\n"
+                       "• La rastrumitaj originaloj ne estos konservataj (neniu «originaloj/»).\n"
+                       "• Se «<nomo>_paginas/» jam ekzistas, kreiĝos «<nomo>_paginas_2/» ktp.\n"
+                       "• La PDF-dosieroj mem ne estos ŝanĝitaj.\n\n" % n_pdf)
         if not messagebox.askyesno(
                 "Redukti bildojn",
-                "Redukti la bildojn de %d dosierujo(j)?\n\n"
-                "• La kunpremitaj bildoj restos en la sama dosierujo.\n"
-                "• La originaloj estos movitaj al la subdosierujo «originaloj/».\n"
-                "• Bildoj kies originalo jam estas en «originaloj/» estos preterlasitaj."
-                % len(bildaj)):
+                "Redukti %d ero(j)n?\n\n" % len(bildaj) + teksto.rstrip()):
             return
         for e in bildaj:
             e.stato, e.progreso, e.farita_paĝoj, e.eraro = "atendas redukton", 0.0, 0, ""
@@ -1038,7 +1070,13 @@ class Tekstrekonilo:
         self.eta_kalkulilo = EtaKalkulilo("Redukto")
         self._lasta_titola_ĝisdatigo = 0.0
         self._agordi_titolon(self.eta_kalkulilo.ĝisdatigi(bildaj, paŭzita=False))
-        self.var_stato.set("Reduktas bildojn de %d eroj (originaloj → originaloj/)…" % len(bildaj))
+        if n_pdf and not n_dos:
+            self.var_stato.set("Reduktas paĝojn de %d PDF (→ <nomo>_paginas/, sen originaloj)…" % n_pdf)
+        elif n_pdf:
+            self.var_stato.set("Reduktas bildojn de %d eroj (%d PDF → <nomo>_paginas/)…"
+                               % (len(bildaj), n_pdf))
+        else:
+            self.var_stato.set("Reduktas bildojn de %d eroj (originaloj → originaloj/)…" % len(bildaj))
 
     def _redukto_fino(self, faritaj_eroj, faritaj_bildoj, eraroj, haltigita, resumo):
         self.butono_rekoni.config(state="normal")
@@ -1081,6 +1119,10 @@ class Tekstrekonilo:
         self.butono_rekoni.config(state="normal")
         self.butono_redukti.config(state="normal")
         self.butono_haltigi.config(state="disabled")
+        mb = kerno.resumo_mb(self.planilo.eroj) if self.planilo is not None else ""
+        if mb:
+            resumo += " · " + mb
+            self.protokolo("OCR · " + mb)
         self.var_stato.set(resumo)
         tuta = len(self.planilo.eroj) if self.planilo is not None else faritaj
         self.eta_kalkulilo = None
