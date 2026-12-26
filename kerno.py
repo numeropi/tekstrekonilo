@@ -741,6 +741,89 @@ with pikepdf.open(vojo, allow_overwriting_input=True) as pdf:
 '''
 
 
+# --- diagnozo de fiaskoj de ocrmypdf (kodo 7 = SubprocessOutputError) -------
+# Kun -v 1 ocrmypdf montras la spuron kun la vera kaŭzo, ekz.
+#   subprocess.CalledProcessError: Command '['tesseract', ...]' died with <Signals.SIGTERM: 15>.
+# Sen -v 1 nur aperas «SubprocessOutputError».  La detalaj linioj de -v 1 ne
+# estas montrataj en la protokolo, krom kiam la rulo malsukcesas.
+_VERBOSE_KOMENCOJ = (
+    "Running:", "Found ", "stdout/stderr", "pikepdf ", "os.symlink",
+    "Gathering info", "Using Tesseract", "Installed fpdf2", "Final size summary",
+    "- pages:", "- fonts:", "- images:", "- other:", "ocrmypdf ",
+    "Speculative PDF/A conversion complete",
+)
+_VERBOSE_ENHAVO = ("Rasterize", "Rasterizing", "resolution (", "OCR image needs no changes",
+                   "mmap enabled")
+_LINGVOJ_LISTO = set("afr amh ara asm aze bel ben bod bos bre bul cat ceb ces chr cos cym dan deu div dzo ell eng enm epo est eus fao fas fil fin fra frm fry gla gle glg grc guj hat heb hin hrv hun hye iku ind isl ita jav jpn kan kat kaz khm kir kmr kor lao lat lav lit ltz mal mar mkd mlt mon mri msa mya nep nld nor oci ori osd pan pol por pus que ron rus san sin slk slv snd spa sqi srp srp_latn sun swa swe syr tam tat tel tgk tha tir ton tur uig ukr urd uzb uzb_cyrl vie yid yor".split())
+
+
+def _estas_detalo_verbose(linio):
+    s = linio.strip()
+    # la detalaj linioj de -v 1 ofte komenciĝas per la paĝnumero («   1 Running: ...»)
+    partoj = s.split(None, 1)
+    if len(partoj) == 2 and partoj[0].isdigit():
+        s = partoj[1]
+    if s in _LINGVOJ_LISTO:
+        return True
+    if s.startswith(_VERBOSE_KOMENCOJ):
+        return True
+    if any(x in s for x in _VERBOSE_ENHAVO):
+        return True
+    return _estas_spuro(linio)
+
+
+def _estas_spuro(linio):
+    """Linioj de la spuro (traceback) de ocrmypdf; la kaŭzo estas resumita aparte."""
+    s = linio.strip()
+    if linio.startswith(("    ", "	")) and not s.startswith("subprocess."):
+        return True
+    if s.startswith(("Traceback", "File ", "^", "raise ", "The above exception",
+                     "During handling of")):
+        return True
+    if s in ("ExitCodeException",):
+        return True
+    if s.startswith(("ocrmypdf.exceptions.", "subprocess.CalledProcessError",
+                     "concurrent.futures")) and "died with" not in s and "returned non-zero" not in s:
+        return True
+    return False
+
+
+def memoro_disponebla_mb():
+    """MemAvailable el /proc/meminfo, en MB (None se ne legebla)."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for linio in f:
+                if linio.startswith("MemAvailable:"):
+                    return int(linio.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _kaŭzo_ocrmypdf(linioj):
+    """Elektas la liniojn, kiuj klarigas kial ocrmypdf malsukcesis."""
+    ŝlosiloj = ("died with", "CalledProcessError", "Error", "error", "ERARO",
+                "Killed", "killed", "Memory", "memory", "No space", "Ghostscript",
+                "Exception", "failed", "Failed", "returned non-zero")
+    trafitaj = []
+    for l in linioj:
+        s = l.strip()
+        if (not s or s == "SubprocessOutputError" or s == "ExitCodeException"
+                or s.startswith(("Traceback", "raise ", "File ", "^", "ocrmypdf.exceptions."))):
+            continue
+        if any(k in s for k in ŝlosiloj):
+            trafitaj.append(s)
+    if not trafitaj:
+        trafitaj = [l.strip() for l in linioj
+                    if l.strip() and l.strip() != "SubprocessOutputError"
+                    and not l.startswith(("Traceback", "  "))][-4:]
+    unikaj = []
+    for s in trafitaj:
+        if s not in unikaj:
+            unikaj.append(s)
+    return unikaj[-5:]
+
+
 class Laboro(threading.Thread):
     """Rulas ocrmypdf por unu ero en propra procezgrupo (paŭzebla)."""
 
@@ -803,7 +886,7 @@ class Laboro(threading.Thread):
             self.sciigi(ero)
 
     def _komando(self, enigo, eligo, reĝimo, kromflanko=None):
-        k = ["nice", "-n", "10", OCRMYPDF, "-l", self.lingvoj,
+        k = ["nice", "-n", "10", OCRMYPDF, "-v", "1", "-l", self.lingvoj,
              "--jobs", str(self.taskoj), "--optimize", "0",
              "--tesseract-pagesegmode", "3", "--tesseract-timeout", "3600",
              "--plugin", KROMAĴO]
@@ -878,6 +961,7 @@ class Laboro(threading.Thread):
 
     def _legi_eliron(self):
         ero = self.ero
+        self.ocr_eligo = []
         for linio in self.procezo.stdout:
             linio = linio.rstrip("\n")
             if linio.startswith("@@PROGRESO"):
@@ -886,7 +970,21 @@ class Laboro(threading.Thread):
                     self._progreso(partoj[1], partoj[3], partoj[4])
                 continue
             if linio.strip():
-                self.protokolo("[%s] %s" % (ero.nomo, linio.strip()))
+                self.ocr_eligo.append(linio.rstrip())
+                if not _estas_detalo_verbose(linio):
+                    self.protokolo("[%s] %s" % (ero.nomo, linio.strip()))
+
+    def _protokoli_kaŭzon(self, kodo):
+        """Skribas en la protokolon la veran kaŭzon de la fiasko de ocrmypdf."""
+        ero = self.ero
+        kaŭzoj = _kaŭzo_ocrmypdf(getattr(self, "ocr_eligo", []))
+        if kaŭzoj:
+            for k in kaŭzoj:
+                self.protokolo("[%s] kaŭzo (kodo %s): %s" % (ero.nomo, kodo, k[:400]))
+        else:
+            self.protokolo("[%s] kaŭzo (kodo %s): ocrmypdf ne skribis klarigon"
+                           % (ero.nomo, kodo))
+        return " | ".join(kaŭzoj)
 
     def _progreso(self, priskribo, sumo, nuna):
         ero = self.ero
@@ -993,7 +1091,9 @@ class Laboro(threading.Thread):
         volas_txt = bool(self.opcioj.get("epo_nor_txt"))
         kromflanko = os.path.join(tmp, "epo_nor.txt")
         sidecar_en_ĉefa = False
-        for provo in range(2):
+        reprovoj_kodo7 = 0
+        self.ocr_eligo = []
+        for provo in range(6):
             # La kromdosiero de la ĉefa rulo taŭgas nur se ĝi uzas epo+nor kaj
             # vere rekonas la paĝojn (kun --skip-text ĝi enhavus nur «OCR skipped»).
             sidecar_en_ĉefa = (volas_txt and self.lingvoj == EPO_NOR_LINGVOJ
@@ -1020,8 +1120,40 @@ class Laboro(threading.Thread):
                 self.protokolo("[%s] jam havas tekston: reprovas per --skip-text" % ero.nomo)
                 reĝimo = "skip"
                 continue
+            if kodo in (7, -9, -15) and reprovoj_kodo7 < 2:
+                kaŭzo = self._protokoli_kaŭzon(kodo)
+                reprovoj_kodo7 += 1
+                if os.path.exists(provizora):
+                    os.remove(provizora)
+                if reprovoj_kodo7 == 1:
+                    self.protokolo("[%s] ocrmypdf malsukcesis (kodo %s, infana procezo); "
+                                   "reprovas (1/2) per la samaj opcioj" % (ero.nomo, kodo))
+                else:
+                    # dua reprovo: unuopa tasko kaj, se mankas memoro, atendo
+                    self.taskoj = 1
+                    disponebla = memoro_disponebla_mb()
+                    if disponebla is not None and disponebla < 1500:
+                        self.protokolo("[%s] malmulte da disponebla memoro (%d MB): atendas 30 s"
+                                       % (ero.nomo, disponebla))
+                        for _ in range(60):
+                            if self.haltigita:
+                                break
+                            time.sleep(0.5)
+                    if self.haltigita:
+                        ero.stato = "haltigita"
+                        self.protokolo("[%s] haltigita de la uzanto" % ero.nomo)
+                        return
+                    self.protokolo("[%s] ocrmypdf denove malsukcesis (kodo %s); reprovas (2/2) "
+                                   "per --jobs 1" % (ero.nomo, kodo))
+                continue
             break
         if kodo != 0 or not os.path.exists(provizora):
+            if reprovoj_kodo7:
+                self._protokoli_kaŭzon(kodo)
+                raise RuntimeError("ocrmypdf finiĝis kun kodo %s (ankaŭ post %d reprovoj)"
+                                   % (kodo, reprovoj_kodo7))
+            if kodo != 0:
+                self._protokoli_kaŭzon(kodo)
             raise RuntimeError("ocrmypdf finiĝis kun kodo %s" % kodo)
 
         mrc_uzita = False
