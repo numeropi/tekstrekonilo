@@ -338,13 +338,16 @@ class Tekstrekonilo:
         self.eniro_lingvoj.bind("<FocusOut>", lambda e: self._normigi_ĝeneralajn())
         self.eniro_lingvoj.bind("<Return>", lambda e: self._normigi_ĝeneralajn())
         ttk.Label(vico2, text="CPU:").pack(side="left", padx=(20, 0))
+        self.etikedo_cpu_nuna = ttk.Label(vico2, text="(nuna — %)", width=11, anchor="center")
+        self.etikedo_cpu_nuna.pack(side="left", padx=(2, 2))
         self.skalo = ttk.Scale(vico2, from_=20, to=90, variable=self.var_cpu,
                                orient="horizontal", length=220, command=self._skalo_movita)
         self.skalo.pack(side="left", padx=4)
         self.etikedo_cpu = ttk.Label(vico2, text="", width=34)
         self.etikedo_cpu.pack(side="left")
         self._skalo_movita()
-        self._cpu_post = None
+        self._cpu_mezurilo = kerno.CpuMezurilo()
+        self._cpu_post = self.radiko.after(1200, self._mezuri_cpu_nunan)
 
         vico3 = ttk.Frame(supro)
         vico3.pack(fill="x", pady=(6, 2))
@@ -554,6 +557,19 @@ class Tekstrekonilo:
     # ------------------------------------------------------------------
     # CPU-glitilo
     # ------------------------------------------------------------------
+    def _mezuri_cpu_nunan(self):
+        """Ĝisdatigas «(nuna X %)» per la meza CPU-uzo ekde la antaŭa legado (/proc/stat)."""
+        self._cpu_post = None
+        try:
+            uzo = self._cpu_mezurilo.mezuri()
+            self.etikedo_cpu_nuna.config(text="(nuna %d %%)" % int(round(max(0.0, min(100.0, uzo)))))
+        except (OSError, ValueError, tk.TclError):
+            pass
+        try:
+            self._cpu_post = self.radiko.after(1200, self._mezuri_cpu_nunan)
+        except tk.TclError:
+            self._cpu_post = None
+
     def _skalo_movita(self, *_):
         valoro = int(round(self.var_cpu.get() / 5.0) * 5)
         kernoj = max(1, int(kerno.NPROC * valoro / 100.0))
