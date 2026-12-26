@@ -1162,11 +1162,10 @@ class Tekstrekonilo:
                        % n_dos)
         if n_pdf:
             teksto += ("PDF-oj (%d):\n"
-                       "• Por ĉiu PDF kreiĝos subdosierujo «<nomo>_paginas/» apud ĝi, kun la "
-                       "reduktitaj paĝobildoj.\n"
-                       "• La rastrumitaj originaloj ne estos konservataj (neniu «originaloj/»).\n"
-                       "• Se «<nomo>_paginas/» jam ekzistas, kreiĝos «<nomo>_paginas_2/» ktp.\n"
-                       "• La PDF-dosieroj mem ne estos ŝanĝitaj.\n\n" % n_pdf)
+                       "• Ĉiu PDF estos anstataŭigita samloke per reduktita PDF kun la sama nomo.\n"
+                       "• La originala PDF estos movita al la subdosierujo «originaloj/» apud ĝi "
+                       "(se tie jam ekzistas samnoma dosiero, aldoniĝos sufikso _2, _3…).\n"
+                       "• La teksta tavolo (OCR) kaj la metadatumoj konserviĝas; ne estas re-OCR.\n\n" % n_pdf)
         if not messagebox.askyesno(
                 "Redukti bildojn",
                 "Redukti %d ero(j)n?\n\n" % len(bildaj) + teksto.rstrip()):
@@ -1186,9 +1185,9 @@ class Tekstrekonilo:
         self._lasta_titola_ĝisdatigo = 0.0
         self._agordi_titolon(self.eta_kalkulilo.ĝisdatigi(bildaj, paŭzita=False))
         if n_pdf and not n_dos:
-            self.var_stato.set("Reduktas paĝojn de %d PDF (→ <nomo>_paginas/, sen originaloj)…" % n_pdf)
+            self.var_stato.set("Reduktas %d PDF (reduktita PDF samloke, originalo → originaloj/)…" % n_pdf)
         elif n_pdf:
-            self.var_stato.set("Reduktas bildojn de %d eroj (%d PDF → <nomo>_paginas/)…"
+            self.var_stato.set("Reduktas bildojn de %d eroj (%d PDF → reduktita PDF, originalo → originaloj/)…"
                                % (len(bildaj), n_pdf))
         else:
             self.var_stato.set("Reduktas bildojn de %d eroj (originaloj → originaloj/)…" % len(bildaj))

@@ -463,11 +463,12 @@ def kalkuli_bajtojn_antaŭ(ero):
 
 def kalkuli_bajtojn_post_redukto(ero):
     """Post «Redukti bildojn»: bilda dosierujo → bildoj restantaj en ĝi (sen originaloj/);
-    PDF → bildoj en la kreita <nomo>_paginas/."""
+    PDF → la reduktita PDF (samnoma, samloke)."""
     if ero.speco == "pdf":
-        if ero.redukta_dosierujo and os.path.isdir(ero.redukta_dosierujo):
-            return _bildaj_bajtoj(ero.redukta_dosierujo)
-        return None
+        try:
+            return os.path.getsize(ero.vojo)
+        except OSError:
+            return None
     return _bildaj_bajtoj(ero.vojo)
 
 
@@ -2370,6 +2371,383 @@ def redukti_pdf_al_bildoj(ero, protokolo, sciigi, halti=None,
     return faritaj, eraroj, orig, nova, eligo, haltigita
 
 
+
+# ---------------------------------------------------------------------------
+# PDF → reduktita PDF samnoma samloke; la originalo iras al originaloj/
+# ---------------------------------------------------------------------------
+# La bildoj (XObjects) ene de la PDF estas malkoditaj, malgrandigitaj laŭ la
+# sama kriterio kiel la bildoj de dosierujoj (rekomendi_maks_flankon +
+# detekti_kolormodon) kaj ree koditaj. La enhava fluo de la paĝoj (do la
+# teksta tavolo de OCR), la tiparoj kaj la metadatumoj (DocInfo/XMP) restas.
+
+def _kolekti_pdf_bildojn(pdf):
+    """Redonas {objgen: stream} de ĉiuj bildaj XObjects (ankaŭ ene de Formoj)."""
+    import pikepdf
+    trovitaj = {}
+    vizititaj = set()
+
+    def rigardi(res, profundo=0):
+        if res is None or profundo > 12:
+            return
+        try:
+            xo = res.get("/XObject")
+        except Exception:  # noqa: BLE001
+            return
+        if xo is None:
+            return
+        for _nomo, obj in xo.items():
+            if not isinstance(obj, pikepdf.Stream):
+                continue
+            og = obj.objgen
+            if og in vizititaj:
+                continue
+            vizititaj.add(og)
+            sub = obj.get("/Subtype")
+            if sub == pikepdf.Name.Image:
+                trovitaj[og] = obj
+            elif sub == pikepdf.Name.Form:
+                rigardi(obj.get("/Resources"), profundo + 1)
+
+    for paĝo in pdf.pages:
+        rigardi(paĝo.get("/Resources"))
+        annots = paĝo.get("/Annots")
+        if annots is not None:
+            for a in annots:
+                try:
+                    ap = a.get("/AP")
+                    if ap is None:
+                        continue
+                    for _k, v in ap.items():
+                        if isinstance(v, pikepdf.Stream):
+                            vizititaj.add(v.objgen)
+                            rigardi(v.get("/Resources"), 1)
+                except Exception:  # noqa: BLE001
+                    continue
+    return trovitaj
+
+
+def _bildo_reduktebla(obj):
+    """Kialo kial bildo ne estu tuŝata, aŭ None."""
+    if bool(obj.get("/ImageMask", False)):
+        return "masko"
+    if "/Mask" in obj:
+        return "kolorŝlosila masko"
+    if "/Decode" in obj:
+        return "Decode"
+    cs = obj.get("/ColorSpace")
+    if cs is not None and isinstance(cs, pikepdf_Array()) and len(cs) > 0 \
+            and cs[0] in (pikepdf_Name("/Separation"), pikepdf_Name("/DeviceN")):
+        return "Separation/DeviceN"
+    sm = obj.get("/SMask")
+    if sm is not None and "/Decode" in sm:
+        return "SMask Decode"
+    return None
+
+
+def pikepdf_Array():
+    import pikepdf
+    return pikepdf.Array
+
+
+def pikepdf_Name(n):
+    import pikepdf
+    return pikepdf.Name(n)
+
+
+def _tasko_pdf_bildo(tasko):
+    """Laboristo: preparas la reduktitan version de unu bildo de PDF.
+    Skribas la novajn datumojn en tmp kaj redonas dict (neniam ĵetas)."""
+    pdf_vojo, objgen, tmp, kw = tasko
+    rez = {"objgen": objgen, "stato": "preterlasita", "kialo": "", "vojo": "", "smask_vojo": ""}
+    import pikepdf
+    from PIL import Image
+    import io
+    import zlib
+    pdf = None
+    try:
+        pdf = pikepdf.open(pdf_vojo)
+        obj = pdf.get_object(objgen)
+        kialo = _bildo_reduktebla(obj)
+        if kialo:
+            rez["kialo"] = kialo
+            return rez
+        malnova = len(obj.read_raw_bytes())
+        pim = pikepdf.PdfImage(obj)
+        im = pim.as_pil_image()
+        fonto = os.path.join(tmp, "b_%d_%d.png" % objgen)
+        if im.mode == "1":
+            im.save(fonto)
+        elif im.mode in ("L", "RGB"):
+            im.save(fonto)
+        else:
+            im.convert("RGB").save(fonto)
+            im = im.convert("RGB")
+        d = kerno_mezuri = mezuri_glifon(fonto)
+        maks = rekomendi_maks_flankon(d, min_glifo=kw["min_glifo"], min_px=kw["min_px"],
+                                      maks_px=kw["maks_px"])
+        modo = detekti_kolormodon(fonto)
+        if im.mode == "1":
+            modo = "1"
+        orig_w, orig_h = im.size
+        lanczos = getattr(Image, "Resampling", Image).LANCZOS
+        nova = im
+        if max(orig_w, orig_h) > maks:
+            skalo = maks / float(max(orig_w, orig_h))
+            nova = im.resize((max(1, int(round(orig_w * skalo))), max(1, int(round(orig_h * skalo)))),
+                             lanczos)
+        buf = io.BytesIO()
+        if modo == "1":
+            if nova.mode != "1":
+                nova = nova.convert("L").point(lambda p: 255 if p >= 128 else 0, mode="1")
+            datumoj = zlib.compress(nova.tobytes(), 9)
+            kodado = "flate1"
+        elif modo == "L":
+            if nova.mode != "L":
+                nova = nova.convert("L")
+            nova.save(buf, "JPEG", quality=kw["kvalito"], optimize=True)
+            datumoj = buf.getvalue()
+            kodado = "jpegL"
+        else:
+            if nova.mode != "RGB":
+                nova = nova.convert("RGB")
+            nova.save(buf, "JPEG", quality=kw["kvalito"], optimize=True)
+            datumoj = buf.getvalue()
+            kodado = "jpegRGB"
+        sm = obj.get("/SMask")
+        sm_datumoj = None
+        sm_malnova = 0
+        if sm is not None:
+            sm_malnova = len(sm.read_raw_bytes())
+            smim = pikepdf.PdfImage(sm).as_pil_image().convert("L")
+            if smim.size != nova.size:
+                smim = smim.resize(nova.size, lanczos)
+            sm_datumoj = zlib.compress(smim.tobytes(), 9)
+        if len(datumoj) + (len(sm_datumoj) if sm_datumoj else 0) >= malnova + sm_malnova:
+            rez["kialo"] = "ne pli malgranda"
+            rez["malnova"] = malnova + sm_malnova
+            return rez
+        vojo = os.path.join(tmp, "r_%d_%d.bin" % objgen)
+        with open(vojo, "wb") as f:
+            f.write(datumoj)
+        rez.update({"stato": "ok", "vojo": vojo, "kodado": kodado, "w": nova.size[0],
+                    "h": nova.size[1], "orig_dim": (orig_w, orig_h), "modo": modo,
+                    "malnova": malnova + sm_malnova,
+                    "nova": len(datumoj) + (len(sm_datumoj) if sm_datumoj else 0),
+                    "glifo_px": d["glifo_px"]})
+        if sm_datumoj is not None:
+            svojo = os.path.join(tmp, "s_%d_%d.bin" % objgen)
+            with open(svojo, "wb") as f:
+                f.write(sm_datumoj)
+            rez["smask_vojo"] = svojo
+        return rez
+    except Exception as exc:  # noqa: BLE001
+        rez["stato"] = "eraro"
+        rez["kialo"] = str(exc)
+        return rez
+    finally:
+        if pdf is not None:
+            pdf.close()
+        try:
+            os.remove(os.path.join(tmp, "b_%d_%d.png" % objgen))
+        except OSError:
+            pass
+
+
+def _apliki_pdf_bildon(pdf, rez):
+    import pikepdf
+    obj = pdf.get_object(tuple(rez["objgen"]))
+    with open(rez["vojo"], "rb") as f:
+        datumoj = f.read()
+    kodado = rez["kodado"]
+    if kodado == "flate1":
+        obj.write(datumoj, filter=pikepdf.Name.FlateDecode)
+        obj.ColorSpace = pikepdf.Name.DeviceGray
+        obj.BitsPerComponent = 1
+    elif kodado == "jpegL":
+        obj.write(datumoj, filter=pikepdf.Name.DCTDecode)
+        obj.ColorSpace = pikepdf.Name.DeviceGray
+        obj.BitsPerComponent = 8
+    else:
+        obj.write(datumoj, filter=pikepdf.Name.DCTDecode)
+        obj.ColorSpace = pikepdf.Name.DeviceRGB
+        obj.BitsPerComponent = 8
+    obj.Width = rez["w"]
+    obj.Height = rez["h"]
+    for k in ("/DecodeParms", "/Intent"):
+        if k in obj and k == "/DecodeParms":
+            del obj[k]
+    if rez.get("smask_vojo"):
+        sm = obj.SMask
+        with open(rez["smask_vojo"], "rb") as f:
+            sm.write(f.read(), filter=pikepdf.Name.FlateDecode)
+        sm.Width = rez["w"]
+        sm.Height = rez["h"]
+        sm.ColorSpace = pikepdf.Name.DeviceGray
+        sm.BitsPerComponent = 8
+        if "/DecodeParms" in sm:
+            del sm["/DecodeParms"]
+
+
+def libera_originala_pdf_vojo(pdf):
+    """Vojo en originaloj/ apud la PDF kiu ne ekzistas: <nomo>.pdf, aŭ
+    <nomo>_2.pdf, <nomo>_3.pdf… se ĝi jam ekzistas."""
+    dos = os.path.join(os.path.dirname(os.path.abspath(pdf)), ORIGINALOJ_SUBDOSIERUJO)
+    nomo = os.path.basename(pdf)
+    bazo, suf = os.path.splitext(nomo)
+    celo = os.path.join(dos, nomo)
+    k = 2
+    while os.path.exists(celo):
+        celo = os.path.join(dos, "%s_%d%s" % (bazo, k, suf))
+        k += 1
+    return celo
+
+
+def redukti_pdf_surloke(ero, protokolo, sciigi, halti=None,
+                        min_glifo=15.0, min_px=1500, maks_px=2800, kvalito=82,
+                        paralela=None):
+    """Reduktas la bildojn ene de PDF kaj anstataŭigas la PDF-on per la reduktita
+    samnoma PDF; la originalo estas movata al originaloj/ apud ĝi.
+    Redonas (faritaj_bildoj, eraroj, orig_bajtoj, novaj_bajtoj, originala_dosierujo, haltigita)."""
+    import pikepdf
+    pdf_vojo = os.path.abspath(ero.vojo)
+    dosierujo = os.path.dirname(pdf_vojo)
+    if os.path.basename(dosierujo) == ORIGINALOJ_SUBDOSIERUJO:
+        ero.stato = "preterlasita (originalo)"
+        sciigi(ero)
+        return 0, 0, 0, 0, "", False
+    orig_bajtoj = os.path.getsize(pdf_vojo)
+    try:
+        pdf = pikepdf.open(pdf_vojo)
+        np = len(pdf.pages)
+        bildoj = _kolekti_pdf_bildojn(pdf)
+    except Exception as exc:  # noqa: BLE001
+        ero.stato = "ERARO"
+        ero.eraro = "ne eblas malfermi la PDF-on: %s" % exc
+        protokolo("[%s] ERARO: %s" % (ero.nomo, ero.eraro))
+        sciigi(ero)
+        return 0, 1, orig_bajtoj, orig_bajtoj, "", False
+    ero.paĝoj = np
+    objgens = sorted(bildoj.keys())
+    protokolo("[%s] PDF kun %d paĝoj kaj %d bildoj; reduktita PDF samloke, originalo → %s/"
+              % (ero.nomo, np, len(objgens), ORIGINALOJ_SUBDOSIERUJO))
+    tmp = tempfile.mkdtemp(prefix=".redukto_pdf_", dir=dosierujo)
+    kunteksto = paralela if paralela is not None else _ParalelaRedukto(1)
+    propra = paralela is None
+    kw = dict(min_glifo=min_glifo, min_px=min_px, maks_px=maks_px, kvalito=kvalito)
+    stato = {"faritaj": 0, "eraroj": 0, "finitaj": 0, "ŝanĝitaj": 0}
+    n = max(1, len(objgens))
+    ero.stato = "reduktas 0/%d" % len(objgens)
+    ero.progreso = 0.0
+    ero.farita_paĝoj = 0
+    sciigi(ero)
+    haltigita = False
+    provizora_pdf = os.path.join(tmp, "reduktita.pdf")
+
+    def preta(tasko, rez, exc):
+        og = tasko[1]
+        if exc is not None or rez is None:
+            rez = {"stato": "eraro", "kialo": str(exc)}
+        stato["finitaj"] += 1
+        if rez["stato"] == "ok":
+            try:
+                _apliki_pdf_bildon(pdf, rez)
+                stato["faritaj"] += 1
+                stato["ŝanĝitaj"] += 1
+                modo_etikedo = {"1": "1-bita", "L": "griza L", "RGB": "kolora RGB"}[rez["modo"]]
+                protokolo("[%s] bildo %d %d: %dx%d → %dx%d (glifo %.1fpx, %s) · %.0f→%.0f KB"
+                          % (ero.nomo, og[0], og[1], rez["orig_dim"][0], rez["orig_dim"][1],
+                             rez["w"], rez["h"], rez["glifo_px"], modo_etikedo,
+                             rez["malnova"] / 1024.0, rez["nova"] / 1024.0))
+            except Exception as e2:  # noqa: BLE001
+                stato["eraroj"] += 1
+                ero.eraro = str(e2)
+                protokolo("[%s] ERARO aplikante bildon %d: %s" % (ero.nomo, og[0], e2))
+        elif rez["stato"] == "eraro":
+            stato["eraroj"] += 1
+            ero.eraro = rez.get("kialo", "")
+            protokolo("[%s] ERARO en bildo %d: %s" % (ero.nomo, og[0], ero.eraro))
+        else:
+            stato["faritaj"] += 1
+            protokolo("[%s] bildo %d ne ŝanĝita (%s)" % (ero.nomo, og[0], rez.get("kialo", "")))
+        k = stato["finitaj"]
+        ero.farita_paĝoj = k
+        ero.progreso = 0.9 * k / float(n)
+        ero.stato = "reduktas bildojn %d/%d" % (k, len(objgens))
+        sciigi(ero)
+
+    originala_dos = ""
+    nova_bajtoj = orig_bajtoj
+    try:
+        if objgens:
+            haltigita = kunteksto.ruli(
+                _tasko_pdf_bildo, [(pdf_vojo, og, tmp, kw) for og in objgens],
+                halti if halti is not None else (lambda: False), preta)
+        if haltigita or propra:
+            kunteksto.fermi(tuj=haltigita)
+        if haltigita:
+            ero.stato = "haltigita"
+            ero.bajtoj_post = None
+            sciigi(ero)
+            return 0, stato["eraroj"], 0, 0, "", True
+        if stato["ŝanĝitaj"] == 0:
+            ero.stato = "ne reduktita (neniu bildo malgrandiĝis)"
+            ero.progreso = 1.0
+            ero.bajtoj_post = orig_bajtoj
+            sciigi(ero)
+            protokolo("[%s] neniu bildo malgrandiĝis; la PDF restas senŝanĝa" % ero.nomo)
+            return stato["faritaj"], stato["eraroj"], orig_bajtoj, orig_bajtoj, "", False
+        pdf.save(provizora_pdf)
+        pdf.close()
+        # kontrolu la provizoran PDF-on antaŭ ol movi la originalon
+        with pikepdf.open(provizora_pdf) as kontrolo:
+            if len(kontrolo.pages) != np:
+                raise RuntimeError("la reduktita PDF havas %d paĝojn anstataŭ %d"
+                                   % (len(kontrolo.pages), np))
+        nova_bajtoj = os.path.getsize(provizora_pdf)
+        if nova_bajtoj >= orig_bajtoj:
+            ero.stato = "ne reduktita (ne pli malgranda)"
+            ero.progreso = 1.0
+            ero.bajtoj_post = orig_bajtoj
+            sciigi(ero)
+            protokolo("[%s] la rezulto ne estas pli malgranda (%.2f MB ≥ %.2f MB); la PDF restas senŝanĝa"
+                      % (ero.nomo, nova_bajtoj / 1048576.0, orig_bajtoj / 1048576.0))
+            return stato["faritaj"], stato["eraroj"], orig_bajtoj, orig_bajtoj, "", False
+        originala_dos = os.path.join(dosierujo, ORIGINALOJ_SUBDOSIERUJO)
+        os.makedirs(originala_dos, exist_ok=True)
+        celo_orig = libera_originala_pdf_vojo(pdf_vojo)
+        shutil.move(pdf_vojo, celo_orig)
+        try:
+            shutil.move(provizora_pdf, pdf_vojo)
+        except Exception:
+            shutil.move(celo_orig, pdf_vojo)
+            raise
+        ero.progreso = 1.0
+        ero.farita_paĝoj = np
+        ero.bajtoj_post = nova_bajtoj
+        if stato["eraroj"]:
+            ero.stato = "reduktita kun %d eraroj (%.1f→%.1f MB)" % (
+                stato["eraroj"], orig_bajtoj / 1048576.0, nova_bajtoj / 1048576.0)
+        else:
+            ero.stato = "reduktita (%.1f→%.1f MB)" % (orig_bajtoj / 1048576.0, nova_bajtoj / 1048576.0)
+        sciigi(ero)
+        protokolo("[%s] FARITA · PDF %.2f MB → %.2f MB · originalo: %s"
+                  % (ero.nomo, orig_bajtoj / 1048576.0, nova_bajtoj / 1048576.0, celo_orig))
+        return stato["faritaj"], stato["eraroj"], orig_bajtoj, nova_bajtoj, originala_dos, False
+    except Exception as exc:  # noqa: BLE001
+        ero.stato = "ERARO"
+        ero.eraro = str(exc)
+        protokolo("[%s] ERARO: %s" % (ero.nomo, ero.eraro))
+        sciigi(ero)
+        return stato["faritaj"], stato["eraroj"] + 1, orig_bajtoj, orig_bajtoj, "", False
+    finally:
+        try:
+            pdf.close()
+        except Exception:  # noqa: BLE001
+            pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
 class Reduktisto(threading.Thread):
     """Fona fadeno kiu reduktas la bildojn de la elektitaj eroj en <dosierujo>/reduktitaj/."""
 
@@ -2405,9 +2783,9 @@ class Reduktisto(threading.Thread):
 
         if any(e.speco == "pdf" for e in self.eroj):
             self.protokolo("==== REDUKTADO KOMENCITA: %d eroj (bildaj dosierujoj: kunpremitaj restas "
-                           "surloke, originaloj → %s/; PDF-oj: reduktitaj paĝoj en <nomo>%s/, "
-                           "sen originaloj) ====" % (len(self.eroj), ORIGINALOJ_SUBDOSIERUJO,
-                                                     PDF_PAGXOJ_SUFIKSO))
+                           "surloke, originaloj → %s/; PDF-oj: reduktita PDF samnoma samloke, "
+                           "originalo → %s/) ====" % (len(self.eroj), ORIGINALOJ_SUBDOSIERUJO,
+                                                     ORIGINALOJ_SUBDOSIERUJO))
         else:
             self.protokolo("==== REDUKTADO KOMENCITA: %d eroj (kunpremitaj restas surloke, "
                            "originaloj → %s/) ====" % (len(self.eroj), ORIGINALOJ_SUBDOSIERUJO))
@@ -2436,7 +2814,7 @@ class Reduktisto(threading.Thread):
             ero.bajtoj_antaŭ = kalkuli_bajtojn_antaŭ(ero)
             ero.bajtoj_post = None
             if ero.speco == "pdf":
-                f, er, o, n, eligo, halt = redukti_pdf_al_bildoj(
+                f, er, o, n, eligo, halt = redukti_pdf_surloke(
                     ero, self.protokolo, self.sciigi, halti=lambda: self._haltigi,
                     min_glifo=self.min_glifo, min_px=self.min_px,
                     maks_px=self.maks_px, kvalito=self.kvalito, paralela=paralela)
@@ -2558,7 +2936,7 @@ class Reduktisto(threading.Thread):
 
         sxpar_tuta = 100.0 * (1.0 - tuta_nova / float(tuta_orig)) if tuta_orig else 0.0
         if any(e.speco == "pdf" for e in self.eroj) and not any(e.speco != "pdf" for e in self.eroj):
-            resumo = ("Reduktado %s en %s: %d paĝoj (%d PDF), rastrumitaj %.2f → reduktitaj %.2f MB "
+            resumo = ("Reduktado %s en %s: %d bildoj (%d PDF), bildoj %.2f → %.2f MB "
                       "(-%.1f%%), %d eraroj"
                       % ("haltigita" if self._haltigi else "FINITA",
                          daŭro_teksto(time.time() - komenco),
@@ -2581,7 +2959,7 @@ class Reduktisto(threading.Thread):
         self.protokolo("==== %s ====" % resumo)
         if len(eligaj_dosierujoj) == 1:
             if all(e.speco == "pdf" for e in self.eroj):
-                self.protokolo("Reduktitaj bildoj: %s" % eligaj_dosierujoj[0])
+                self.protokolo("Originaloj de la PDF-oj: %s" % eligaj_dosierujoj[0])
             else:
                 self.protokolo("Originaloj: %s" % eligaj_dosierujoj[0])
         self.fine(faritaj_eroj, faritaj_bildoj, eraroj, self._haltigi, resumo)
