@@ -328,7 +328,7 @@ class Tekstrekonilo:
             variable=self.var_mrc).pack(side="left")
         ttk.Checkbutton(
             vico1b,
-            text="Krei .ocr.epo.nor.txt (epo+nor)",
+            text="Krei *.ocr.<lingvoj>.*.txt",
             variable=self.var_epo_nor_txt).pack(side="left", padx=(14, 0))
 
         vico2 = ttk.Frame(supro)
