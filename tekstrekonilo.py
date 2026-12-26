@@ -358,6 +358,9 @@ class Tekstrekonilo:
         self.butono_redukti.pack(side="left", padx=(6, 0))
         self.butono_ocr_txt = ttk.Button(vico3, text="Krei ocr.txt", command=self.krei_ocr_txt)
         self.butono_ocr_txt.pack(side="left", padx=(6, 0))
+        self.butono_metadatumoj = ttk.Button(vico3, text="Legi metadatumojn",
+                                             command=self.legi_metadatumojn)
+        self.butono_metadatumoj.pack(side="left", padx=(6, 0))
         self.butono_haltigi = ttk.Button(vico3, text="■ Haltigi", command=self.haltigi,
                                          state="disabled")
         self.butono_haltigi.pack(side="left", padx=(6, 18))
@@ -587,6 +590,7 @@ class Tekstrekonilo:
         self.butono_rekoni.config(state=stato)
         self.butono_redukti.config(state=stato)
         self.butono_ocr_txt.config(state=stato)
+        self.butono_metadatumoj.config(state=stato)
         self.butono_haltigi.config(state="disabled" if liberaj else "normal")
 
     def _markoj_ŝanĝitaj(self):
@@ -604,8 +608,10 @@ class Tekstrekonilo:
                         and (e.stato or "").startswith("atendas"))]
 
     def _laboras(self):
+        fadeno = getattr(self, "metadatumoj_fadeno", None)
         return ((self.planilo is not None and self.planilo.is_alive())
-                or (self.reduktisto is not None and self.reduktisto.is_alive()))
+                or (self.reduktisto is not None and self.reduktisto.is_alive())
+                or (fadeno is not None and fadeno.is_alive()))
 
     def malfermi_dosierujon(self):
         if self._laboras():
@@ -727,10 +733,13 @@ class Tekstrekonilo:
                 ekzistantaj.add(ŝlosilo)
                 novaj.append(e)
         for e in novaj:
+            kerno.prepari_sen_analizo(e, self.eliga_dosierujo())
             self.eroj.append(e)
             e.iid = self.arbo.insert("", "end", values=self._valoroj(e))
             self.eroj_laŭ_iid[e.iid] = e
         mesaĝo = "Falo: aldonitaj %d eroj" % len(novaj)
+        if novaj:
+            mesaĝo += " · metadatumoj ne legitaj (butono «Legi metadatumojn»)"
         if duoblaj:
             mesaĝo += " · %d jam estis en la listo" % duoblaj
         mesaĝo += noto
@@ -738,7 +747,6 @@ class Tekstrekonilo:
         self.protokolo("Faligitaj: %s → %s" % (", ".join(subtenataj)[:300], mesaĝo))
         if novaj:
             self.arbo.see(novaj[0].iid)
-            self._analizi_fone(novaj)
         self._konservi_staton()
         return len(novaj)
 
@@ -792,11 +800,30 @@ class Tekstrekonilo:
         self.etikedo_eligo.config(text="Eligo: " + self.eliga_dosierujo())
         if not self._laboras():
             self._agordi_titolon(BAZA_TITOLO)
-        self.var_stato.set("Analizas %d erojn…" % len(eroj))
-        self.protokolo("Malfermita: %s (%d eroj)" % (", ".join(vojoj)[:300], len(eroj)))
-        self._analizi_fone(eroj)
+        eliga = self.eliga_dosierujo()
+        for e in eroj:
+            kerno.prepari_sen_analizo(e, eliga)
+            self._ĝisdatigi_vicon(e)
+        self.var_stato.set("%d eroj aldonitaj · metadatumoj ne legitaj "
+                           "(premu «Legi metadatumojn» por la markitaj)" % len(eroj))
+        self.protokolo("Malfermita: %s (%d eroj, sen legi metadatumojn)"
+                       % (", ".join(vojoj)[:300], len(eroj)))
 
-    def _analizi_fone(self, eroj):
+    def legi_metadatumojn(self):
+        """Butono «Legi metadatumojn»: legas la metadatumojn de la markitaj eroj,
+        unu post la alia, en fona fadeno."""
+        if self._laboras():
+            return
+        markitaj = [e for e in self.eroj if e.markita]
+        if not markitaj:
+            messagebox.showinfo("Legi metadatumojn", "Neniu ero estas markita.")
+            return
+        self._ŝalti_butonojn(False)
+        self.butono_haltigi.config(state="disabled")
+        self.var_stato.set("Legas metadatumojn de %d markitaj eroj…" % len(markitaj))
+        self.metadatumoj_fadeno = self._analizi_fone(markitaj, fini_butonojn=True)
+
+    def _analizi_fone(self, eroj, fini_butonojn=False):
         eliga = self.eliga_dosierujo()
 
         def laboro():
@@ -813,7 +840,11 @@ class Tekstrekonilo:
                 "%s %d" % (k or "?", n) for k, n in sorted(resumo.items())))
             self.vico.put(("stato", "Pretas: %d eroj, %d markitaj."
                            % (len(eroj), sum(1 for e in eroj if e.markita))))
-        threading.Thread(target=laboro, daemon=True).start()
+            if fini_butonojn:
+                self.vico.put(("metadatumoj_fino",))
+        fadeno = threading.Thread(target=laboro, daemon=True)
+        fadeno.start()
+        return fadeno
 
     def reanalizi_ĉion(self):
         if self.eroj and not self._laboras():
@@ -835,8 +866,9 @@ class Tekstrekonilo:
 
     def _aktualigi_eligojn(self):
         self.etikedo_eligo.config(text="Eligo: " + self.eliga_dosierujo())
-        if self.eroj:
-            self.reanalizi_ĉion()
+        eliga = self.eliga_dosierujo()
+        for e in self.eroj:
+            e.eligo = kerno.kalkuli_eligon(e, eliga)
 
     # ------------------------------------------------------------------
     # La listo
@@ -1257,6 +1289,8 @@ class Tekstrekonilo:
                 elif speco == "fino":
                     self._ĝisdatigi_ĉion()
                     self._fino(*evento[1:])
+                elif speco == "metadatumoj_fino":
+                    self._ŝalti_butonojn(True)
                 elif speco == "redukto_fino":
                     self._ĝisdatigi_ĉion()
                     self._redukto_fino(*evento[1:])

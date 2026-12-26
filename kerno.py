@@ -294,6 +294,7 @@ class Ero:
         self.redukta_dosierujo = ""  # PDF: subdosierujo <nomo>_paginas/ kun la reduktitaj bildoj
         self.epo_nor_teksto = ""     # vojo de la kreita <fonto>.ocr.epo.nor.txt (se petita)
         self.epo_nor_eraro = False
+        self.analizita = False       # metadatumoj (paĝoj, teksta tavolo, OCR…) jam legitaj?
 
     # Tekstoj por la kolumnoj de la listo
     def teksto_bildoj(self):
@@ -521,6 +522,58 @@ def analizi(ero, eliga_dosierujo):
         ero.stato = "eligo jam ekzistas (%s)" % ero.eligo_dato
     else:
         ero.stato = "atendas" if ero.markita else "ne markita"
+    ero.analizita = True
+
+
+def prepari_sen_analizo(ero, eliga_dosierujo):
+    """Malmultekosta preparado kiam ero estas aldonita (sen legi metadatumojn):
+    nur la eliga vojo kaj la grandeco «Antaŭ (MB)». La metadatumoj estas legitaj
+    poste per la butono «Legi metadatumojn» aŭ aŭtomate kiam laboro bezonas ilin."""
+    ero.eligo = kalkuli_eligon(ero, eliga_dosierujo)
+    ero.bajtoj_antaŭ = kalkuli_bajtojn_antaŭ(ero)
+    ero.analizita = False
+    ero.stato = "metadatumoj ne legitaj"
+
+
+def certigi_analizon(ero, eliga_dosierujo=None, protokolo=None):
+    """Legas la metadatumojn de la ero se ili ankoraŭ ne estis legitaj."""
+    if getattr(ero, "analizita", False):
+        return False
+    markita = ero.markita
+    if not eliga_dosierujo:
+        eliga_dosierujo = (os.path.dirname(ero.eligo) if ero.eligo
+                           else os.path.dirname(ero.vojo.rstrip("/")))
+    if protokolo:
+        protokolo("[%s] legas metadatumojn (ankoraŭ ne legitaj)" % ero.nomo)
+    analizi(ero, eliga_dosierujo)
+    ero.markita = markita
+    return True
+
+
+NUR_TEKSTO_MAKS_JOBOJ = 2     # «Krei ocr.txt»: maksimume tiom da kernoj por unu ero
+
+
+def pdf_teksta_tavolo(vojo):
+    """Ĉu la PDF jam havas tekstan tavolon (OCR aŭ denaska teksto)?
+
+    Redonas (havas, priskribo). Uzata de «Krei ocr.txt»: se jes, la teksto estas
+    nur eltirata per pdftotext -layout, sen refari la OCR-on."""
+    _, info, _ = ruli(["pdfinfo", vojo], 60)
+    paĝoj = 0
+    for linio in info.splitlines():
+        if linio.startswith("Pages:"):
+            try:
+                paĝoj = int(linio.split(":", 1)[1].strip())
+            except ValueError:
+                paĝoj = 0
+    _, tiparoj, _ = ruli(["pdffonts", vojo], 180)
+    n_tiparoj = sum(1 for l in tiparoj.splitlines()[2:] if l.strip())
+    _, teksto, _ = ruli(["pdftotext", vojo, "-"], 900)
+    signoj = sum(1 for c in teksto if c.isalnum())
+    mezumo = signoj / float(max(1, paĝoj))
+    havas = signoj >= 25 and (mezumo >= 25 or (n_tiparoj > 0 and mezumo >= 10))
+    return havas, ("%d paĝoj, %d tiparoj, %d literoj/ciferoj (%.0f po paĝo)"
+                   % (paĝoj, n_tiparoj, signoj, mezumo))
 
 
 def serĉi_erojn(radiko):
@@ -1122,6 +1175,40 @@ class Laboro(threading.Thread):
             self.protokolo("[%s] averto: %s ne skribita: %s" % (ero.nomo, EPO_NOR_SUFIKSO, e))
 
 
+    def _elpreni_ekzistantan_tekston(self):
+        """Se la PDF jam havas tekstan tavolon, skribas <fonto>.ocr.epo.nor.txt
+        per pdftotext -layout (sen OCR). Redonas True se la dosiero estis skribita."""
+        ero = self.ero
+        try:
+            havas, priskribo = pdf_teksta_tavolo(ero.vojo)
+        except Exception as e:  # noqa: BLE001
+            havas, priskribo = False, "kontrolo malsukcesis: %s" % e
+        if not havas:
+            self.protokolo("[%s] vojo: ocrmypdf %s (sen teksta tavolo: %s)"
+                           % (ero.nomo, EPO_NOR_LINGVOJ, priskribo))
+            return False
+        celo = vojo_de_epo_nor_teksto(ero)
+        provizora = celo + ".tmp"
+        ero.stato = "elprenas tekston (pdftotext)"
+        self.sciigi(ero)
+        kodo, _, er = ruli(["nice", "-n", "10", "pdftotext", "-layout", ero.vojo, provizora], 1800)
+        if kodo != 0 or not os.path.isfile(provizora) or os.path.getsize(provizora) == 0:
+            if os.path.exists(provizora):
+                os.remove(provizora)
+            self.protokolo("[%s] pdftotext malsukcesis (kodo %s: %s); vojo: ocrmypdf %s"
+                           % (ero.nomo, kodo, er.strip()[-200:], EPO_NOR_LINGVOJ))
+            return False
+        os.replace(provizora, celo)
+        ero.epo_nor_teksto = celo
+        ero.progreso = 1.0
+        ero.farita_paĝoj = ero.paĝoj
+        ero.stato = "farita · +" + EPO_NOR_SUFIKSO
+        self.protokolo("[%s] vojo: pdftotext -layout (jam havas tekstan tavolon: %s) → %s (%d bajtoj)"
+                       % (ero.nomo, priskribo, celo, os.path.getsize(celo)))
+        self.protokolo("[%s] FARITA (nur teksto) en %s → %s"
+                       % (ero.nomo, daŭro_teksto(time.time() - self.komenco), celo))
+        return True
+
     # --- nur la teksta dosiero <fonto>.ocr.epo.nor.txt (butono «Krei ocr.txt») ---
     def _fari_nur_tekston(self, tmp):
         """Kreas nur <fonto>.ocr.epo.nor.txt (epo+nor), sen krei nek anstataŭigi
@@ -1135,7 +1222,18 @@ class Laboro(threading.Thread):
         ero.progreso, ero.farita_paĝoj, ero.eraro = 0.0, 0, ""
         ero.epo_nor_teksto = ""
         ero.epo_nor_eraro = False
+        # Memorsekure: maksimume NUR_TEKSTO_MAKS_JOBOJ kernoj, kaj nur 1 se
+        # malmulte da memoro disponeblas.
+        self.taskoj = max(1, min(int(self.taskoj), NUR_TEKSTO_MAKS_JOBOJ))
+        disponebla = memoro_disponebla_mb()
+        if disponebla is not None and disponebla < 1500 and self.taskoj > 1:
+            self.protokolo("[%s] malmulte da disponebla memoro (%d MB): --jobs 1"
+                           % (ero.nomo, disponebla))
+            self.taskoj = 1
+        ero.stato = "teksto %s (%d kernoj)" % (EPO_NOR_LINGVOJ, self.taskoj)
         self.sciigi(ero)
+        if ero.speco == "pdf" and self._elpreni_ekzistantan_tekston():
+            return
         enigo = self._kunmeti_bildojn(tmp) if ero.speco == "bildoj" else ero.vojo
         kromflanko = os.path.join(tmp, "epo_nor.txt")
         forĵeti = os.path.join(tmp, "epo_nor_forĵeti.pdf")
@@ -1153,6 +1251,8 @@ class Laboro(threading.Thread):
                        "--plugin", KROMAĴO,
                        "--force-ocr", "--output-type", "pdf",
                        "--sidecar", kromflanko, enigo, forĵeti]
+            if ero.speco == "bildoj" and provo == 0:
+                self.protokolo("[%s] vojo: ocrmypdf %s (bilda dosierujo)" % (ero.nomo, EPO_NOR_LINGVOJ))
             self.protokolo("[%s] nur teksto %s · %s" % (ero.nomo, EPO_NOR_LINGVOJ, " ".join(
                 os.path.basename(x) if x in (KROMAĴO, OCRMYPDF) else x for x in komando[3:])))
             self.procezo = subprocess.Popen(
@@ -1214,6 +1314,10 @@ class Laboro(threading.Thread):
                        % (ero.nomo, daŭro_teksto(time.time() - self.komenco), celo))
 
     def _fari(self, tmp):
+        certigi_analizon(self.ero, protokolo=self.protokolo)
+        if self.haltigita:
+            self.ero.stato = "haltigita"
+            return
         if self.opcioj.get("nur_teksto"):
             return self._fari_nur_tekston(tmp)
         ero = self.ero
@@ -1442,6 +1546,10 @@ class Planilo(threading.Thread):
         lasta_mezuro = lasta_stato = time.time()
         self.protokolo("Komenco: %d eroj · %d kernoj · CPU-celo %d%% → buĝeto %d"
                        % (len(self.eroj), NPROC, self.celo, self.baza_buĝeto()))
+        nur_teksto = bool(self.opcioj.get("nur_teksto"))
+        if nur_teksto:
+            self.protokolo("Nur teksto: la eroj estas prilaborataj unu post la alia "
+                           "(maksimume %d kernoj por ero)" % NUR_TEKSTO_MAKS_JOBOJ, kruda=True)
         while (atendantaj or self.kurantaj) and not self.haltigi_peto:
             for l in list(self.kurantaj):
                 if not l.is_alive():
@@ -1486,9 +1594,12 @@ class Planilo(threading.Thread):
             else:
                 self._malmarkitaj_ekde = None
             libera = buĝeto - uzataj
-            if (atendantaj and libera > 0 and not any(l.paŭzita for l in self.kurantaj)):
-                n = min(len(atendantaj), libera)
+            if (atendantaj and libera > 0 and not any(l.paŭzita for l in self.kurantaj)
+                    and not (nur_teksto and self.kurantaj)):
+                n = 1 if nur_teksto else min(len(atendantaj), libera)
                 taskoj = max(1, libera // n)
+                if nur_teksto:
+                    taskoj = min(taskoj, NUR_TEKSTO_MAKS_JOBOJ)
                 indekso = next((i for i, e in enumerate(atendantaj)
                                 if not ero_prokrastita_pro_malmarko(e)), None)
                 if indekso is None:
