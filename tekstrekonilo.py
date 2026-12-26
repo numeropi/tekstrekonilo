@@ -256,7 +256,8 @@ class Tekstrekonilo:
         self._konstrui_suprajn()
         self._konstrui_centron()
         self._konstrui_malsupron()
-        self._ŝanĝi_vostan_dosieron(self.protokolo.vojo)
+        # Ĉe la lanĉo la panelo estu tute malplena: nur linioj de nun.
+        self._ŝanĝi_vostan_dosieron(self.protokolo.vojo, nur_novajn=True)
         self._agordi_faligon()
 
         radiko.protocol("WM_DELETE_WINDOW", self.fermi)
@@ -1350,13 +1351,20 @@ class Tekstrekonilo:
     # ------------------------------------------------------------------
     # Protokolo: «tail -f» enkonstruita
     # ------------------------------------------------------------------
-    def _ŝanĝi_vostan_dosieron(self, vojo):
+    def _ŝanĝi_vostan_dosieron(self, vojo, nur_novajn=False):
         self.vosto_vojo = vojo
         try:
             grando = os.path.getsize(vojo)
         except OSError:
             grando = 0
-        self.vosto_pozicio = max(0, grando - 8000)   # montru la finon de malnova protokolo
+        if nur_novajn:
+            # nur linioj skribotaj ekde nun; la lanĉa linio de ĉi tiu lanĉo
+            # (skribata poste de la fona kontrolo de iloj) ankaŭ ne aperu
+            self.vosto_pozicio = grando
+            self.kaŝi_lanĉan_linion = True
+        else:
+            self.vosto_pozicio = max(0, grando - 8000)   # montru la finon de malnova protokolo
+            self.kaŝi_lanĉan_linion = False
         self.etikedo_protokolo.config(text="Protokolo (tail -f %s)" % vojo)
 
     def _legi_voston(self):
@@ -1372,7 +1380,12 @@ class Tekstrekonilo:
                     lasta = datumoj.rfind(b"\n")
                     if lasta >= 0:
                         self.vosto_pozicio += lasta + 1
-                        self._aldoni_tekston(datumoj[:lasta + 1].decode("utf-8", "replace"))
+                        teksto = datumoj[:lasta + 1].decode("utf-8", "replace")
+                        if getattr(self, "kaŝi_lanĉan_linion", False):
+                            teksto = "".join(l for l in teksto.splitlines(True)
+                                             if "Tekstrekonilo lanĉita" not in l)
+                        if teksto:
+                            self._aldoni_tekston(teksto)
         except OSError:
             pass
         self.radiko.after(300, self._legi_voston)
