@@ -89,6 +89,7 @@ class Tekstrekonilo:
         self.radika_dosierujo = None
         self.propra_eliga_dosierujo = None
         self.planilo = None
+        self.reduktisto = None
         self.vico = queue.Queue()
         self.protokolo = kerno.Protokolo(os.path.join(
             "/tmp", "tekstrekonilo_%s.log" % os.environ.get("USER", "uzanto")))
@@ -206,6 +207,9 @@ class Tekstrekonilo:
         vico3.pack(fill="x", pady=(6, 2))
         self.butono_rekoni = ttk.Button(vico3, text="▶ Rekoni OCR", command=self.rekoni)
         self.butono_rekoni.pack(side="left")
+        self.butono_redukti = ttk.Button(vico3, text="⬇ Redukti bildojn",
+                                         command=self.redukti_bildojn)
+        self.butono_redukti.pack(side="left", padx=(6, 0))
         self.butono_haltigi = ttk.Button(vico3, text="■ Haltigi", command=self.haltigi,
                                          state="disabled")
         self.butono_haltigi.pack(side="left", padx=(6, 18))
@@ -243,6 +247,12 @@ class Tekstrekonilo:
         self.arbo.bind("<space>", lambda e: self._baskuli_elektitajn())
         self.arbo.bind("<Button-3>", self._dekstra_klako)
         self.arbo.bind("<Double-1>", self._duobla_klako)
+        self.arbo.bind("<Control-a>", self._elekti_ĉion_liston)
+        self.arbo.bind("<Control-A>", self._elekti_ĉion_liston)
+        self.arbo.bind("<Delete>", self._supr_el_listo)
+        self.arbo.bind("<KP_Delete>", self._supr_el_listo)
+        self.radiko.bind("<Control-a>", self._elekti_ĉion_se_ne_teksto)
+        self.radiko.bind("<Control-A>", self._elekti_ĉion_se_ne_teksto)
         self.paneo.add(kadro, weight=3)
 
         self.kunteksta = tk.Menu(self.radiko, tearoff=False)
@@ -254,6 +264,8 @@ class Tekstrekonilo:
         self.kunteksta.add_command(label="Marki", command=lambda: self._marki_elektitajn(True))
         self.kunteksta.add_command(label="Malmarki", command=lambda: self._marki_elektitajn(False))
         self.kunteksta.add_command(label="Reanalizi", command=self.reanalizi_elektitajn)
+        self.kunteksta.add_command(label="Redukti bildojn (originaloj → originaloj/)",
+                                   command=lambda: self.redukti_bildojn(nur_elektitaj=True))
         self.kunteksta.add_separator()
         self.kunteksta.add_command(label="Malfermi la fonton", command=lambda: self._malfermi(False))
         self.kunteksta.add_command(label="Malfermi la eligon", command=lambda: self._malfermi(True))
@@ -409,7 +421,8 @@ class Tekstrekonilo:
     # Malfermado kaj analizo
     # ------------------------------------------------------------------
     def _laboras(self):
-        return self.planilo is not None and self.planilo.is_alive()
+        return ((self.planilo is not None and self.planilo.is_alive())
+                or (self.reduktisto is not None and self.reduktisto.is_alive()))
 
     def malfermi_dosierujon(self):
         if self._laboras():
@@ -738,6 +751,24 @@ class Tekstrekonilo:
             e.lingvoj = None
             self._ĝisdatigi_vicon(e)
 
+    def _elekti_ĉion_liston(self, _evento=None):
+        ĉiuj = self.arbo.get_children()
+        if ĉiuj:
+            self.arbo.selection_set(ĉiuj)
+            self.arbo.focus(ĉiuj[0])
+        self.arbo.focus_set()
+        return "break"
+
+    def _elekti_ĉion_se_ne_teksto(self, evento=None):
+        fokuso = self.radiko.focus_get()
+        if isinstance(fokuso, (tk.Entry, ttk.Entry, tk.Text)):
+            return None
+        return self._elekti_ĉion_liston(evento)
+
+    def _supr_el_listo(self, _evento=None):
+        self.forigi_el_listo()
+        return "break"
+
     def forigi_el_listo(self):
         if self._laboras():
             return
@@ -825,16 +856,74 @@ class Tekstrekonilo:
             eliga_dosierujo=self.eliga_dosierujo())
         self.planilo.start()
         self.butono_rekoni.config(state="disabled")
+        self.butono_redukti.config(state="disabled")
         self.butono_haltigi.config(state="normal")
         self.var_stato.set("OCR de %d eroj…" % len(markitaj))
 
+    def redukti_bildojn(self, nur_elektitaj=False):
+        if self._laboras():
+            return
+        fonto = self._elektitaj() if nur_elektitaj else [e for e in self.eroj if e.markita]
+        bildaj = [e for e in fonto if e.speco == "bildoj"]
+        if not bildaj:
+            messagebox.showinfo(
+                "Redukti bildojn",
+                "Neniu dosierujo kun bildoj estas %s.\n\n"
+                "Malfermu dosierujon kun bildoj (menuo «Malfermi») aŭ trenu ĝin en la liston."
+                % ("elektita" if nur_elektitaj else "markita"))
+            return
+        if not messagebox.askyesno(
+                "Redukti bildojn",
+                "Redukti la bildojn de %d dosierujo(j)?\n\n"
+                "• La kunpremitaj bildoj restos en la sama dosierujo.\n"
+                "• La originaloj estos movitaj al la subdosierujo «originaloj/».\n"
+                "• Bildoj kies originalo jam estas en «originaloj/» estos preterlasitaj."
+                % len(bildaj)):
+            return
+        for e in bildaj:
+            e.stato, e.progreso, e.farita_paĝoj, e.eraro = "atendas redukton", 0.0, 0, ""
+            self._ĝisdatigi_vicon(e)
+        self.reduktisto = kerno.Reduktisto(
+            bildaj, self.protokolo,
+            sciigi=lambda e: self.vico.put(("ero", e)),
+            fine=lambda *a: self.vico.put(("redukto_fino",) + a))
+        self.reduktisto.start()
+        self.butono_rekoni.config(state="disabled")
+        self.butono_redukti.config(state="disabled")
+        self.butono_haltigi.config(state="normal")
+        self.var_stato.set("Reduktas bildojn de %d eroj (originaloj → originaloj/)…" % len(bildaj))
+
+    def _redukto_fino(self, faritaj_eroj, faritaj_bildoj, eraroj, haltigita, resumo):
+        self.butono_rekoni.config(state="normal")
+        self.butono_redukti.config(state="normal")
+        self.butono_haltigi.config(state="disabled")
+        self.var_stato.set(resumo)
+        if haltigita:
+            return
+        if self.var_sciigo.get():
+            nomo = os.path.basename(self.radika_dosierujo or "")
+            threading.Thread(target=kerno.sistema_sciigo, args=(
+                "BitArkivo",
+                "%s: bildoj reduktitaj (%d bildoj, %d eraroj)" % (nomo, faritaj_bildoj, eraroj)),
+                daemon=True).start()
+        if self.var_sono.get():
+            def soni():
+                if not kerno.ludi_sonon():
+                    self.vico.put(("sonorilo",))
+            threading.Thread(target=soni, daemon=True).start()
+
     def haltigi(self):
-        if self._laboras() and messagebox.askyesno(
-                "Haltigi", "Ĉu haltigi la OCR-on? Nefinitaj eroj ne estos konservitaj."):
-            self.planilo.haltigi()
+        if self.planilo is not None and self.planilo.is_alive():
+            if messagebox.askyesno(
+                    "Haltigi", "Ĉu haltigi la OCR-on? Nefinitaj eroj ne estos konservitaj."):
+                self.planilo.haltigi()
+        elif self.reduktisto is not None and self.reduktisto.is_alive():
+            if messagebox.askyesno("Haltigi", "Ĉu haltigi la reduktadon de bildoj?"):
+                self.reduktisto.haltigi()
 
     def _fino(self, faritaj, eraroj, haltigita, resumo):
         self.butono_rekoni.config(state="normal")
+        self.butono_redukti.config(state="normal")
         self.butono_haltigi.config(state="disabled")
         self.var_stato.set(resumo)
         if haltigita:
@@ -884,6 +973,9 @@ class Tekstrekonilo:
                 elif speco == "fino":
                     self._ĝisdatigi_ĉion()
                     self._fino(*evento[1:])
+                elif speco == "redukto_fino":
+                    self._ĝisdatigi_ĉion()
+                    self._redukto_fino(*evento[1:])
                 elif speco == "sonorilo":
                     self.radiko.bell()
                 elif speco == "iloj":
@@ -900,7 +992,7 @@ class Tekstrekonilo:
         for e in self._ĝisdatigotaj:
             self._ĝisdatigi_vicon(e)
         self._ĝisdatigotaj.clear()
-        if self._laboras():
+        if self.planilo is not None and self.planilo.is_alive():
             eroj = self.planilo.eroj
             paĝoj = sum(e.paĝoj for e in eroj) or 1
             faritaj = sum(e.paĝoj * e.progreso if e.paĝoj else 0 for e in eroj)
@@ -908,7 +1000,15 @@ class Tekstrekonilo:
             pretaj = sum(1 for e in eroj if e.progreso >= 1.0 or e.stato == "ERARO")
             self.var_stato.set("%d/%d eroj · %d/%d paĝoj · CPU %d%%" % (
                 pretaj, len(eroj), int(faritaj), paĝoj, self.planilo.cpu))
-        elif self.planilo is not None:
+        elif self.reduktisto is not None and self.reduktisto.is_alive():
+            eroj = self.reduktisto.eroj
+            paĝoj = sum(e.paĝoj for e in eroj) or 1
+            faritaj = sum(e.farita_paĝoj for e in eroj)
+            self.tuta_progreso["value"] = int(1000 * faritaj / paĝoj)
+            pretaj = sum(1 for e in eroj if e.progreso >= 1.0)
+            self.var_stato.set("Reduktas: %d/%d eroj · %d/%d bildoj" % (
+                pretaj, len(eroj), int(faritaj), paĝoj))
+        elif self.planilo is not None or self.reduktisto is not None:
             self.tuta_progreso["value"] = 1000
 
     # ------------------------------------------------------------------
@@ -1000,9 +1100,12 @@ class Tekstrekonilo:
 
     def fermi(self):
         if self._laboras():
-            if not messagebox.askyesno("Eliri", "OCR ankoraŭ ruliĝas. Ĉu haltigi kaj eliri?"):
+            if not messagebox.askyesno("Eliri", "Laboro ankoraŭ ruliĝas. Ĉu haltigi kaj eliri?"):
                 return
-            self.planilo.haltigi()
+            if self.planilo is not None and self.planilo.is_alive():
+                self.planilo.haltigi()
+            if self.reduktisto is not None and self.reduktisto.is_alive():
+                self.reduktisto.haltigi()
         self.radiko.destroy()
 
 

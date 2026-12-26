@@ -32,7 +32,9 @@ SONO_FINO = "/usr/share/sounds/freedesktop/stereo/complete.oga"
 BILDAJ_SUFIKSOJ = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".ppm", ".pgm",
                    ".pbm", ".bmp", ".jp2", ".webp")
 PRETERLASATAJ_DOSIERUJOJ = {"ocred", "konvertita", "__pycache__", "pdfa",
-                            "escaneos"}
+                            "escaneos", "reduktitaj", "originaloj"}
+REDUKTITAJ_SUBDOSIERUJO = "reduktitaj"   # malnova (ne plu uzata)
+ORIGINALOJ_SUBDOSIERUJO = "originaloj"   # la originaloj estas movataj ĉi tien
 ELIGA_SUBDOSIERUJO = "_pdfa"          # laŭ la gvidilo: labor-PDF/A en TODO/<Gazeto>/_pdfa/
 PROTOKOLA_NOMO = "_progreso.log"      # laŭ la gvidilo §0.1 (tail -f)
 DEFAŬLTAJ_LINGVOJ = "epo"             # laŭ la gvidilo: Tesseract «epo» defaŭlte
@@ -1099,3 +1101,360 @@ def sistema_sciigo(titolo, teksto):
 
 def dormigi_komputilon():
     return ruli(["systemctl", "suspend"], 30)
+# ---------------------------------------------------------------------------
+# Reduktado de skanitaj bildoj laŭ teksta denseco kaj kolormodo
+# ---------------------------------------------------------------------------
+
+def _importi_bildajn_ilojn():
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageOps
+    return cv2, np, Image, ImageOps
+
+
+def _legi_grizan(vojo, cv2, np, Image, ImageOps):
+    g = cv2.imread(vojo, cv2.IMREAD_GRAYSCALE)
+    if g is not None:
+        return g
+    with Image.open(vojo) as im:
+        im = ImageOps.exif_transpose(im).convert("L")
+        return np.array(im)
+
+
+def mezuri_glifon(vojo, g=None):
+    """Mezuras la medianan liter-alton (glifo_px) per OpenCV (sen OCR)."""
+    cv2, np, Image, ImageOps = _importi_bildajn_ilojn()
+    if g is None:
+        g = _legi_grizan(vojo, cv2, np, Image, ImageOps)
+    h, w = g.shape[:2]
+    b = cv2.adaptiveThreshold(
+        g, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 51, 15
+    )
+    _, _, st, _ = cv2.connectedComponentsWithStats(b, 8)
+    if len(st) <= 1:
+        glifo_px = 0.0
+        n_komp = 0
+    else:
+        hh, ww, ar = st[1:, 3], st[1:, 2], st[1:, 4]
+        m = (hh > h * 0.004) & (hh < h * 0.05) & (ww < hh * 3) & (ar > 15)
+        n_komp = int(m.sum())
+        glifo_px = float(np.median(hh[m])) if n_komp > 20 else 0.0
+    return {
+        "w": int(w),
+        "h": int(h),
+        "glifo_px": round(glifo_px, 1),
+        "glifo_pct": round(100.0 * glifo_px / h, 2) if (glifo_px and h) else 0.0,
+        "n_komponantoj": n_komp,
+    }
+
+
+def rekomendi_maks_flankon(d, min_glifo=15.0, min_px=1500, maks_px=2800):
+    """Kalkulas la celan plej grandan flankon (neniam pligrandigas; <=2000px restas)."""
+    flanko = max(d["w"], d["h"])
+    if flanko <= 2000:
+        return int(flanko)
+    if d["glifo_px"] <= 0:
+        return int(min(flanko, min_px))
+    skalo = float(min_glifo) / float(d["glifo_px"])
+    celo = int(math.ceil((flanko * skalo) / 50.0) * 50)
+    return int(min(flanko, max(min_px, min(celo, maks_px))))
+
+
+def detekti_kolormodon(vojo, g=None):
+    """Detektas la optimuman kolormodon: '1' (pura N/B), 'L' (griza) aŭ 'RGB' (kolora).
+
+    Pritraktas malnovan flavecan/sepian paperon en RGB kiel unukoloran (griza 'L'),
+    konservante 'RGB' nur kiam ekzistas realaj koloraj elementoj aŭ vigle kolora papero.
+    """
+    cv2, np, Image, ImageOps = _importi_bildajn_ilojn()
+    img = cv2.imread(vojo, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        with Image.open(vojo) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode == "1":
+                return "1"
+            if im.mode in ("L", "LA"):
+                img = np.array(im.convert("L"))
+            else:
+                rgb = np.array(im.convert("RGB"))
+                img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+    if img.ndim == 3 and img.shape[2] >= 3:
+        bgr = img[:, :, :3]
+        h, w = bgr.shape[:2]
+        if max(h, w) > 500:
+            skalo = 500.0 / float(max(h, w))
+            malgranda = cv2.resize(
+                bgr, (max(1, int(w * skalo)), max(1, int(h * skalo))),
+                interpolation=cv2.INTER_AREA
+            )
+        else:
+            malgranda = bgr
+        lab = cv2.cvtColor(malgranda, cv2.COLOR_BGR2LAB).astype(np.float32)
+        L = lab[:, :, 0]
+        a = lab[:, :, 1] - 128.0
+        b = lab[:, :, 2] - 128.0
+        papero = L >= np.percentile(L, 50)
+        med_L = max(float(np.median(L[papero])), 1.0)
+        med_a = float(np.median(a[papero]))
+        med_b = float(np.median(b[papero]))
+
+        # Vigle kolora papero (ne neŭtrala nek flaveca/sepia malnova papero)
+        if abs(med_a) > 10.0 or med_b < -8.0 or med_b > 28.0:
+            return "RGB"
+
+        # Kroma devio relative al la linio de nigra inko (0,0) al papero (med_a, med_b)
+        skalo_L = np.clip(L / med_L, 0.0, 1.2)
+        a_res = a - med_a * skalo_L
+        b_res = b - med_b * skalo_L
+        kromo = np.sqrt(a_res * a_res + b_res * b_res)
+        if float((kromo > 18.0).mean()) >= 0.003 or float(np.percentile(kromo, 99.5)) > 24.0:
+            return "RGB"
+
+        if g is None:
+            g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    else:
+        if g is None:
+            g = img if img.ndim == 2 else img[:, :, 0]
+
+    # Pura nigro-blanko (1-bita sen mezaj grizoj) — sur plena distingivo
+    bw_proporcio = float(((g < 25) | (g > 230)).mean())
+    mez_grizo = float(((g >= 40) & (g <= 215)).mean())
+    if bw_proporcio >= 0.96 and mez_grizo < 0.025:
+        return "1"
+    return "L"
+
+
+def redukti_bildon(fonto, celo_dosierujo, min_glifo=15.0, min_px=1500, maks_px=2800,
+                   kvalito=82):
+    """Reduktas unu bildon en celo_dosierujo kaj redonas resumon (dict)."""
+    cv2, np, Image, ImageOps = _importi_bildajn_ilojn()
+    os.makedirs(celo_dosierujo, exist_ok=True)
+    orig_bajtoj = os.path.getsize(fonto)
+
+    g = _legi_grizan(fonto, cv2, np, Image, ImageOps)
+    d = mezuri_glifon(fonto, g=g)
+    maks_flanko = rekomendi_maks_flankon(d, min_glifo=min_glifo, min_px=min_px, maks_px=maks_px)
+    modo = detekti_kolormodon(fonto, g=g)
+    lanczos = getattr(Image, "Resampling", Image).LANCZOS
+
+    bazo = os.path.splitext(os.path.basename(fonto))[0]
+    with Image.open(fonto) as im0:
+        im = ImageOps.exif_transpose(im0)
+        orig_w, orig_h = im.size
+        if modo == "1":
+            eligo = os.path.join(celo_dosierujo, bazo + ".png")
+            if max(im.size) > maks_flanko:
+                im = im.convert("L")
+                im.thumbnail((maks_flanko, maks_flanko), lanczos)
+                im = im.point(lambda p: 255 if p >= 128 else 0, mode="1")
+            elif im.mode != "1":
+                im = im.convert("L").point(lambda p: 255 if p >= 128 else 0, mode="1")
+            im.save(eligo, "PNG", optimize=True)
+        else:
+            eligo = os.path.join(celo_dosierujo, bazo + ".jpg")
+            if im.mode != modo:
+                im = im.convert(modo)
+            if max(im.size) > maks_flanko:
+                im.thumbnail((maks_flanko, maks_flanko), lanczos)
+            im.save(eligo, "JPEG", quality=kvalito, optimize=True, progressive=True)
+        nova_w, nova_h = im.size
+
+    novaj_bajtoj = os.path.getsize(eligo)
+    sxpar = 100.0 * (1.0 - (novaj_bajtoj / float(orig_bajtoj))) if orig_bajtoj else 0.0
+    return {
+        "fonto": fonto,
+        "eligo": eligo,
+        "orig_dim": (orig_w, orig_h),
+        "nova_dim": (nova_w, nova_h),
+        "orig_bajtoj": orig_bajtoj,
+        "novaj_bajtoj": novaj_bajtoj,
+        "glifo_px": d["glifo_px"],
+        "maks_flanko": maks_flanko,
+        "modo": modo,
+        "ŝpar_pct": round(sxpar, 1),
+    }
+
+
+def originalo_jam_konservita(fonto):
+    """True se originaloj/ jam enhavas dosieron kun la sama nomo aŭ bazonomo."""
+    dosierujo = os.path.dirname(fonto)
+    orig = os.path.join(dosierujo, ORIGINALOJ_SUBDOSIERUJO)
+    if not os.path.isdir(orig):
+        return False
+    nomo = os.path.basename(fonto)
+    bazo = os.path.splitext(nomo)[0]
+    for d in os.listdir(orig):
+        if d == nomo or os.path.splitext(d)[0] == bazo:
+            return True
+    return False
+
+
+def redukti_surloke(fonto, **kw):
+    """Reduktas surloke: kunpremita bildo restas en la dosierujo, la originalo
+    estas movata al <dosierujo>/originaloj/. Neniam anstataŭigas ekzistantan
+    sekurkopion. Redonas resumon aŭ None se preterlasita."""
+    dosierujo = os.path.dirname(os.path.abspath(fonto))
+    nomo = os.path.basename(fonto)
+    orig_dos = os.path.join(dosierujo, ORIGINALOJ_SUBDOSIERUJO)
+    if originalo_jam_konservita(fonto):
+        return None
+    tmp = tempfile.mkdtemp(prefix=".redukto_", dir=dosierujo)
+    try:
+        r = redukti_bildon(fonto, tmp, **kw)
+        provizora = r["eligo"]
+        if not os.path.isfile(provizora) or os.path.getsize(provizora) == 0:
+            raise RuntimeError("la kunpremita dosiero ne kreiĝis")
+        from PIL import Image
+        with Image.open(provizora) as im:
+            im.verify()
+        fina = os.path.join(dosierujo, os.path.basename(provizora))
+        if os.path.abspath(fina) != os.path.abspath(fonto) and os.path.exists(fina):
+            raise RuntimeError("%s jam ekzistas" % os.path.basename(fina))
+        os.makedirs(orig_dos, exist_ok=True)
+        celo_orig = os.path.join(orig_dos, nomo)
+        if os.path.exists(celo_orig):
+            raise RuntimeError("originaloj/%s jam ekzistas" % nomo)
+        shutil.move(fonto, celo_orig)
+        try:
+            shutil.move(provizora, fina)
+        except Exception:
+            shutil.move(celo_orig, fonto)   # restarigu la originalon
+            raise
+        r["eligo"] = fina
+        r["originalo"] = celo_orig
+        return r
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+class Reduktisto(threading.Thread):
+    """Fona fadeno kiu reduktas la bildojn de la elektitaj eroj en <dosierujo>/reduktitaj/."""
+
+    def __init__(self, eroj, protokolo, sciigi, fine,
+                 min_glifo=15.0, min_px=1500, maks_px=2800, kvalito=82):
+        super().__init__(daemon=True)
+        self.eroj = list(eroj)
+        self.protokolo = protokolo
+        self.sciigi = sciigi
+        self.fine = fine
+        self.min_glifo = min_glifo
+        self.min_px = min_px
+        self.maks_px = maks_px
+        self.kvalito = kvalito
+        self._haltigi = False
+
+    def haltigi(self):
+        self._haltigi = True
+
+    def run(self):
+        komenco = time.time()
+        faritaj_eroj = 0
+        faritaj_bildoj = 0
+        eraroj = 0
+        tuta_orig = 0
+        tuta_nova = 0
+        eligaj_dosierujoj = []
+
+        self.protokolo("==== REDUKTADO KOMENCITA: %d eroj (kunpremitaj restas surloke, "
+                       "originaloj → %s/) ====" % (len(self.eroj), ORIGINALOJ_SUBDOSIERUJO))
+        preterlasitaj = 0
+
+        for ero in self.eroj:
+            if self._haltigi:
+                break
+            if os.path.basename(ero.vojo.rstrip("/")) in (REDUKTITAJ_SUBDOSIERUJO,
+                                                          ORIGINALOJ_SUBDOSIERUJO):
+                ero.stato = "preterlasita (jam reduktitaj)"
+                self.sciigi(ero)
+                continue
+            if not ero.bildaj_dosieroj:
+                analizi_bildojn(ero)
+            bildoj = ero.bildaj_dosieroj
+            if not bildoj:
+                ero.stato = "neniu bildo"
+                self.sciigi(ero)
+                continue
+
+            celo = os.path.join(ero.vojo, ORIGINALOJ_SUBDOSIERUJO)
+            eligaj_dosierujoj.append(celo)
+            ero_orig = 0
+            ero_nova = 0
+            ero_eraroj = 0
+            ero.stato = "reduktas 0/%d" % len(bildoj)
+            ero.progreso = 0.0
+            ero.farita_paĝoj = 0
+            self.sciigi(ero)
+
+            for idx, vojo in enumerate(bildoj, 1):
+                if self._haltigi:
+                    ero.stato = "haltigita (%d/%d)" % (idx - 1, len(bildoj))
+                    self.sciigi(ero)
+                    break
+                try:
+                    r = redukti_surloke(
+                        vojo, min_glifo=self.min_glifo,
+                        min_px=self.min_px, maks_px=self.maks_px, kvalito=self.kvalito
+                    )
+                    if r is None:
+                        preterlasitaj += 1
+                        self.protokolo("[%s] %s preterlasita: la originalo jam estas en %s/"
+                                       % (ero.nomo, os.path.basename(vojo),
+                                          ORIGINALOJ_SUBDOSIERUJO))
+                        ero.farita_paĝoj = idx
+                        ero.progreso = idx / float(len(bildoj))
+                        self.sciigi(ero)
+                        continue
+                    ero_orig += r["orig_bajtoj"]
+                    ero_nova += r["novaj_bajtoj"]
+                    tuta_orig += r["orig_bajtoj"]
+                    tuta_nova += r["novaj_bajtoj"]
+                    faritaj_bildoj += 1
+                    modo_etikedo = {"1": "1-bita PNG", "L": "griza L", "RGB": "kolora RGB"}[r["modo"]]
+                    self.protokolo(
+                        "[%s] %s → %s · %dx%d → %dx%d (glifo %.1fpx, %s) · %.0f→%.0f KB (%+.0f%%)"
+                        % (ero.nomo, os.path.basename(vojo), os.path.basename(r["eligo"]),
+                           r["orig_dim"][0], r["orig_dim"][1], r["nova_dim"][0], r["nova_dim"][1],
+                           r["glifo_px"], modo_etikedo,
+                           r["orig_bajtoj"] / 1024.0, r["novaj_bajtoj"] / 1024.0,
+                           -r["ŝpar_pct"])
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    ero_eraroj += 1
+                    eraroj += 1
+                    ero.eraro = str(exc)
+                    self.protokolo("[%s] ERARO en %s: %s" % (ero.nomo, os.path.basename(vojo), exc))
+                ero.farita_paĝoj = idx
+                ero.progreso = idx / float(len(bildoj))
+                ero.stato = "reduktas %d/%d" % (idx, len(bildoj))
+                self.sciigi(ero)
+
+            analizi_bildojn(ero)   # dosiernomoj eble ŝanĝiĝis (.jpg → .png)
+            if not self._haltigi:
+                if ero_eraroj:
+                    ero.stato = "reduktita kun %d eraroj" % ero_eraroj
+                else:
+                    faritaj_eroj += 1
+                    ero.progreso = 1.0
+                    ero.stato = "reduktita (%.1f→%.1f MB)" % (
+                        ero_orig / (1024.0 * 1024.0), ero_nova / (1024.0 * 1024.0))
+                self.sciigi(ero)
+                sxpar_ero = 100.0 * (1.0 - ero_nova / float(ero_orig)) if ero_orig else 0.0
+                self.protokolo(
+                    "[%s] FARITA · originaloj en %s · %.2f → %.2f MB (-%.1f%%)"
+                    % (ero.nomo, celo, ero_orig / (1024.0 * 1024.0),
+                       ero_nova / (1024.0 * 1024.0), sxpar_ero)
+                )
+
+        sxpar_tuta = 100.0 * (1.0 - tuta_nova / float(tuta_orig)) if tuta_orig else 0.0
+        resumo = ("Reduktado %s en %s: %d bildoj (%d eroj), %.2f → %.2f MB (-%.1f%%), "
+                  "%d preterlasitaj (jam en originaloj/), %d eraroj"
+                  % ("haltigita" if self._haltigi else "FINITA",
+                     daŭro_teksto(time.time() - komenco),
+                     faritaj_bildoj, faritaj_eroj,
+                     tuta_orig / (1024.0 * 1024.0), tuta_nova / (1024.0 * 1024.0),
+                     sxpar_tuta, preterlasitaj, eraroj))
+        self.protokolo("==== %s ====" % resumo)
+        if len(eligaj_dosierujoj) == 1:
+            self.protokolo("Originaloj: %s" % eligaj_dosierujoj[0])
+        self.fine(faritaj_eroj, faritaj_bildoj, eraroj, self._haltigi, resumo)
