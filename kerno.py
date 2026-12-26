@@ -1072,7 +1072,101 @@ class Laboro(threading.Thread):
             ero.epo_nor_eraro = True
             self.protokolo("[%s] averto: %s ne skribita: %s" % (ero.nomo, EPO_NOR_SUFIKSO, e))
 
+
+    # --- nur la teksta dosiero <fonto>.ocr.epo.nor.txt (butono «Krei ocr.txt») ---
+    def _fari_nur_tekston(self, tmp):
+        """Kreas nur <fonto>.ocr.epo.nor.txt (epo+nor), sen krei nek anstataŭigi
+        la OCR-PDF-on.  Rulas ocrmypdf --force-ocr kun la kromdosiero (sidecar)
+        al provizora PDF en tmp, kiu estas forĵetata.  Samaj reprovoj je kodo 7
+        kiel la ĉefa OCR."""
+        ero = self.ero
+        if not OCRMYPDF:
+            raise RuntimeError("ocrmypdf ne trovita")
+        ero.stato = "teksto %s (%d kernoj)" % (EPO_NOR_LINGVOJ, self.taskoj)
+        ero.progreso, ero.farita_paĝoj, ero.eraro = 0.0, 0, ""
+        ero.epo_nor_teksto = ""
+        ero.epo_nor_eraro = False
+        self.sciigi(ero)
+        enigo = self._kunmeti_bildojn(tmp) if ero.speco == "bildoj" else ero.vojo
+        kromflanko = os.path.join(tmp, "epo_nor.txt")
+        forĵeti = os.path.join(tmp, "epo_nor_forĵeti.pdf")
+        mediumo = dict(os.environ, OMP_THREAD_LIMIT="1", PYTHONUNBUFFERED="1")
+        reprovoj_kodo7 = 0
+        self.ocr_eligo = []
+        kodo = None
+        for provo in range(4):
+            for p in (kromflanko, forĵeti):
+                if os.path.exists(p):
+                    os.remove(p)
+            komando = ["nice", "-n", "10", OCRMYPDF, "-v", "1", "-l", EPO_NOR_LINGVOJ,
+                       "--jobs", str(self.taskoj), "--optimize", "0",
+                       "--tesseract-pagesegmode", "3", "--tesseract-timeout", "3600",
+                       "--plugin", KROMAĴO,
+                       "--force-ocr", "--output-type", "pdf",
+                       "--sidecar", kromflanko, enigo, forĵeti]
+            self.protokolo("[%s] nur teksto %s · %s" % (ero.nomo, EPO_NOR_LINGVOJ, " ".join(
+                os.path.basename(x) if x in (KROMAĴO, OCRMYPDF) else x for x in komando[3:])))
+            self.procezo = subprocess.Popen(
+                komando, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                universal_newlines=True, errors="replace", bufsize=1,
+                env=mediumo, start_new_session=True)
+            if self.paŭzita:
+                self._signalo(signal.SIGSTOP)
+            self._legi_eliron()
+            kodo = self.procezo.wait()
+            if self.haltigita:
+                ero.stato = "haltigita"
+                self.protokolo("[%s] haltigita de la uzanto" % ero.nomo)
+                return
+            if kodo in (7, -9, -15) and reprovoj_kodo7 < 2:
+                self._protokoli_kaŭzon(kodo)
+                reprovoj_kodo7 += 1
+                if reprovoj_kodo7 == 1:
+                    self.protokolo("[%s] ocrmypdf malsukcesis (kodo %s, infana procezo); "
+                                   "reprovas (1/2) per la samaj opcioj" % (ero.nomo, kodo))
+                else:
+                    self.taskoj = 1
+                    disponebla = memoro_disponebla_mb()
+                    if disponebla is not None and disponebla < 1500:
+                        self.protokolo("[%s] malmulte da disponebla memoro (%d MB): atendas 30 s"
+                                       % (ero.nomo, disponebla))
+                        for _ in range(60):
+                            if self.haltigita:
+                                break
+                            time.sleep(0.5)
+                    if self.haltigita:
+                        ero.stato = "haltigita"
+                        self.protokolo("[%s] haltigita de la uzanto" % ero.nomo)
+                        return
+                    self.protokolo("[%s] ocrmypdf denove malsukcesis (kodo %s); reprovas (2/2) "
+                                   "per --jobs 1" % (ero.nomo, kodo))
+                continue
+            break
+        if kodo != 0 or not os.path.isfile(kromflanko):
+            if kodo != 0:
+                self._protokoli_kaŭzon(kodo)
+            ero.epo_nor_eraro = True
+            if reprovoj_kodo7:
+                raise RuntimeError("ocrmypdf finiĝis kun kodo %s (ankaŭ post %d reprovoj)"
+                                   % (kodo, reprovoj_kodo7))
+            raise RuntimeError("ocrmypdf finiĝis kun kodo %s%s" % (
+                kodo, "" if os.path.isfile(kromflanko) or kodo != 0 else " (sen kromdosiero)"))
+        celo = vojo_de_epo_nor_teksto(ero)
+        provizora = celo + ".tmp"
+        shutil.copyfile(kromflanko, provizora)
+        os.replace(provizora, celo)
+        ero.epo_nor_teksto = celo
+        self.protokolo("[%s] teksto %s → %s (%d bajtoj)"
+                       % (ero.nomo, EPO_NOR_LINGVOJ, celo, os.path.getsize(celo)))
+        ero.progreso = 1.0
+        ero.farita_paĝoj = ero.paĝoj
+        ero.stato = "farita · +" + EPO_NOR_SUFIKSO
+        self.protokolo("[%s] FARITA (nur teksto) en %s → %s"
+                       % (ero.nomo, daŭro_teksto(time.time() - self.komenco), celo))
+
     def _fari(self, tmp):
+        if self.opcioj.get("nur_teksto"):
+            return self._fari_nur_tekston(tmp)
         ero = self.ero
         if not OCRMYPDF:
             raise RuntimeError("ocrmypdf ne trovita")
@@ -1353,6 +1447,9 @@ class Planilo(threading.Thread):
         self.protokolo(self.stata_linio(fina=True), kruda=True)
         if self.haltigi_peto:
             resumo = "ERARO: haltigita de la uzanto (%d/%d faritaj)" % (faritaj, len(self.eroj))
+        elif self.opcioj.get("nur_teksto"):
+            resumo = "FINITA (nur teksto): %d %s kreitaj, %d fiaskoj, en %s" % (
+                faritaj, EPO_NOR_SUFIKSO, eraroj, daŭro_teksto(time.time() - self.komenco))
         else:
             resumo = "FINITA: %d PDF faritaj, %d fiaskoj, en %s" % (
                 faritaj, eraroj, daŭro_teksto(time.time() - self.komenco))

@@ -39,7 +39,7 @@ KOLUMNOJ = (
     ("speco", "Speco", 60),
     ("paĝoj", "Paĝoj", 55),
     ("bildoj", "Bildoj", 120),
-    ("ocr", "OCR (dato)", 210),
+    ("ocr", "OCR", 210),
     ("lingvoj", "Lingvoj", 110),
     ("progreso", "Progreso", 220),
     ("stato", "Stato", 200),
@@ -246,7 +246,8 @@ class Tekstrekonilo:
         self.var_mrc = tk.BooleanVar(value=False)
         self.var_epo_nor_txt = tk.BooleanVar(value=True)
         self.var_verapdf = tk.BooleanVar(value=os.path.exists(kerno.VERAPDF))
-        self.var_sciigo = tk.BooleanVar(value=True)
+        # «Sono post fino» kaj «Sciigo» estas unu sola elektilo
+        self.var_sciigo = self.var_sono
         self.var_lingvoj = tk.StringVar(value=kerno.DEFAŬLTAJ_LINGVOJ)
         self.var_cpu = tk.DoubleVar(value=80.0)
         self.var_stato = tk.StringVar(value="Malfermu dosierujon aŭ PDF-on (menuo «Malfermi»).")
@@ -285,8 +286,8 @@ class Tekstrekonilo:
                             command=self.defaŭlta_eligo)
         agordoj.add_separator()
         agordoj.add_checkbutton(label="Kontroli PDF/A per veraPDF", variable=self.var_verapdf)
-        agordoj.add_checkbutton(label="Sciigo de la sistemo (notify-send) je la fino",
-                                variable=self.var_sciigo)
+        agordoj.add_checkbutton(label="Sono kaj sciigo (notify-send) post fino",
+                                variable=self.var_sono)
         agordoj.add_checkbutton(label="Devigi re-OCR (--force-ocr)", variable=self.var_devigi)
         agordoj.add_checkbutton(
             label="Kunpremo per tavoloj (MRC, Mixed Raster Content), ne plata bildo",
@@ -311,10 +312,8 @@ class Tekstrekonilo:
         vico1.pack(fill="x")
         ttk.Checkbutton(vico1, text="Dormigi komputilon post fino",
                         variable=self.var_dormigi).pack(side="left")
-        ttk.Checkbutton(vico1, text="Sono post fino",
+        ttk.Checkbutton(vico1, text="Sono kaj sciigo post fino",
                         variable=self.var_sono).pack(side="left", padx=(14, 0))
-        ttk.Checkbutton(vico1, text="Sciigo (notify-send)",
-                        variable=self.var_sciigo).pack(side="left", padx=(14, 0))
         ttk.Checkbutton(vico1, text="Devigi re-OCR",
                         variable=self.var_devigi).pack(side="left", padx=(14, 0))
         ttk.Checkbutton(vico1, text="Kontroli PDF/A (veraPDF)",
@@ -349,11 +348,13 @@ class Tekstrekonilo:
 
         vico3 = ttk.Frame(supro)
         vico3.pack(fill="x", pady=(6, 2))
-        self.butono_rekoni = ttk.Button(vico3, text="▶ Rekoni OCR", command=self.rekoni)
+        self.butono_rekoni = ttk.Button(vico3, text="OCR", command=self.rekoni)
         self.butono_rekoni.pack(side="left")
         self.butono_redukti = ttk.Button(vico3, text="⬇ Redukti bildojn",
                                          command=self.redukti_bildojn)
         self.butono_redukti.pack(side="left", padx=(6, 0))
+        self.butono_ocr_txt = ttk.Button(vico3, text="Krei ocr.txt", command=self.krei_ocr_txt)
+        self.butono_ocr_txt.pack(side="left", padx=(6, 0))
         self.butono_haltigi = ttk.Button(vico3, text="■ Haltigi", command=self.haltigi,
                                          state="disabled")
         self.butono_haltigi.pack(side="left", padx=(6, 18))
@@ -565,6 +566,13 @@ class Tekstrekonilo:
     # ------------------------------------------------------------------
     # Malfermado kaj analizo
     # ------------------------------------------------------------------
+    def _ŝalti_butonojn(self, liberaj):
+        stato = "normal" if liberaj else "disabled"
+        self.butono_rekoni.config(state=stato)
+        self.butono_redukti.config(state=stato)
+        self.butono_ocr_txt.config(state=stato)
+        self.butono_haltigi.config(state="disabled" if liberaj else "normal")
+
     def _laboras(self):
         return ((self.planilo is not None and self.planilo.is_alive())
                 or (self.reduktisto is not None and self.reduktisto.is_alive()))
@@ -810,7 +818,7 @@ class Tekstrekonilo:
                 progreso += "  %d/%d" % (e.farita_paĝoj, e.paĝoj)
         else:
             progreso = ""
-        lingvoj = e.lingvoj if e.lingvoj else "(ĝen.) " + self.var_lingvoj.get()
+        lingvoj = e.lingvoj if e.lingvoj else self.var_lingvoj.get()
         stato = e.stato + (" — " + e.eraro if e.eraro else "")
         return ("☑" if e.markita else "☐", e.nomo, "PDF" if e.speco == "pdf" else "bildoj",
                 e.paĝoj or "", e.teksto_bildoj() if e.klaso else "",
@@ -1009,13 +1017,49 @@ class Tekstrekonilo:
             cpu_sciigi=lambda cpu, b: self.vico.put(("cpu", cpu, b)),
             eliga_dosierujo=self.eliga_dosierujo())
         self.planilo.start()
-        self.butono_rekoni.config(state="disabled")
-        self.butono_redukti.config(state="disabled")
-        self.butono_haltigi.config(state="normal")
+        self._ŝalti_butonojn(False)
         self.eta_kalkulilo = EtaKalkulilo("OCR")
         self._lasta_titola_ĝisdatigo = 0.0
         self._agordi_titolon(self.eta_kalkulilo.ĝisdatigi(markitaj, paŭzita=False))
         self.var_stato.set("OCR de %d eroj…" % len(markitaj))
+
+    def krei_ocr_txt(self):
+        """Butono «Krei ocr.txt»: nur la teksta dosiero <fonto>.ocr.epo.nor.txt
+        por la markitaj eroj, sen krei nek anstataŭigi la OCR-PDF-on."""
+        if self._laboras():
+            return
+        markitaj = [e for e in self.eroj if e.markita]
+        if not markitaj:
+            messagebox.showinfo("Krei ocr.txt", "Neniu ero estas markita.")
+            return
+        ĝeneralaj = self._normigi_ĝeneralajn(averti=False)
+        mankantaj = set(kerno.mankantaj_lingvoj(kerno.EPO_NOR_LINGVOJ))
+        if mankantaj:
+            if not self._montri_instaladon(sorted(mankantaj)):
+                return
+        if not kerno.OCRMYPDF:
+            messagebox.showerror("Mankas ocrmypdf", "ocrmypdf ne troviĝis (atendita en %s)."
+                                 % kerno.VENV_BIN)
+            return
+        for e in markitaj:
+            e.stato, e.progreso, e.farita_paĝoj, e.eraro = "atendas tekston", 0.0, 0, ""
+            self._ĝisdatigi_vicon(e)
+        self.protokolo("tail -f %s" % self.protokolo.vojo)
+        self.protokolo("Krei ocr.txt: nur %s (%s), sen krei nek anstataŭigi OCR-PDF-ojn"
+                       % (kerno.EPO_NOR_SUFIKSO, kerno.EPO_NOR_LINGVOJ), kruda=True)
+        self.planilo = kerno.Planilo(
+            markitaj, ĝeneralaj, int(round(self.var_cpu.get() / 5.0) * 5),
+            {"nur_teksto": True},
+            self.protokolo, sciigi=lambda e: self.vico.put(("ero", e)),
+            fine=lambda *a: self.vico.put(("fino",) + a),
+            cpu_sciigi=lambda cpu, b: self.vico.put(("cpu", cpu, b)),
+            eliga_dosierujo=self.eliga_dosierujo())
+        self.planilo.start()
+        self._ŝalti_butonojn(False)
+        self.eta_kalkulilo = EtaKalkulilo("ocr.txt")
+        self._lasta_titola_ĝisdatigo = 0.0
+        self._agordi_titolon(self.eta_kalkulilo.ĝisdatigi(markitaj, paŭzita=False))
+        self.var_stato.set("Kreas %s por %d eroj…" % (kerno.EPO_NOR_SUFIKSO, len(markitaj)))
 
     def redukti_bildojn(self, nur_elektitaj=False):
         if self._laboras():
@@ -1066,9 +1110,7 @@ class Tekstrekonilo:
             sciigi=lambda e: self.vico.put(("ero", e)),
             fine=lambda *a: self.vico.put(("redukto_fino",) + a))
         self.reduktisto.start()
-        self.butono_rekoni.config(state="disabled")
-        self.butono_redukti.config(state="disabled")
-        self.butono_haltigi.config(state="normal")
+        self._ŝalti_butonojn(False)
         self.eta_kalkulilo = EtaKalkulilo("Redukto")
         self._lasta_titola_ĝisdatigo = 0.0
         self._agordi_titolon(self.eta_kalkulilo.ĝisdatigi(bildaj, paŭzita=False))
@@ -1081,9 +1123,7 @@ class Tekstrekonilo:
             self.var_stato.set("Reduktas bildojn de %d eroj (originaloj → originaloj/)…" % len(bildaj))
 
     def _redukto_fino(self, faritaj_eroj, faritaj_bildoj, eraroj, haltigita, resumo):
-        self.butono_rekoni.config(state="normal")
-        self.butono_redukti.config(state="normal")
-        self.butono_haltigi.config(state="disabled")
+        self._ŝalti_butonojn(True)
         self.var_stato.set(resumo)
         tuta = len(self.reduktisto.eroj) if self.reduktisto is not None else faritaj_eroj
         self.eta_kalkulilo = None
@@ -1118,9 +1158,7 @@ class Tekstrekonilo:
                 self.reduktisto.haltigi()
 
     def _fino(self, faritaj, eraroj, haltigita, resumo):
-        self.butono_rekoni.config(state="normal")
-        self.butono_redukti.config(state="normal")
-        self.butono_haltigi.config(state="disabled")
+        self._ŝalti_butonojn(True)
         mb = kerno.resumo_mb(self.planilo.eroj) if self.planilo is not None else ""
         if mb:
             resumo += " · " + mb
