@@ -244,6 +244,7 @@ class Tekstrekonilo:
         self.var_sono = tk.BooleanVar(value=True)
         self.var_devigi = tk.BooleanVar(value=False)
         self.var_mrc = tk.BooleanVar(value=False)
+        self.var_epo_nor_txt = tk.BooleanVar(value=True)
         self.var_verapdf = tk.BooleanVar(value=os.path.exists(kerno.VERAPDF))
         self.var_sciigo = tk.BooleanVar(value=True)
         self.var_lingvoj = tk.StringVar(value=kerno.DEFAŬLTAJ_LINGVOJ)
@@ -325,6 +326,10 @@ class Tekstrekonilo:
             vico1b,
             text="Uzi kunpremon per tavoloj (MRC, Mixed Raster Content), ne platan bildon",
             variable=self.var_mrc).pack(side="left")
+        ttk.Checkbutton(
+            vico1b,
+            text="Krei .ocr.epo.nor.txt (epo+nor)",
+            variable=self.var_epo_nor_txt).pack(side="left", padx=(14, 0))
 
         vico2 = ttk.Frame(supro)
         vico2.pack(fill="x", pady=(6, 0))
@@ -334,16 +339,13 @@ class Tekstrekonilo:
         self.eniro_lingvoj.bind("<FocusOut>", lambda e: self._normigi_ĝeneralajn())
         self.eniro_lingvoj.bind("<Return>", lambda e: self._normigi_ĝeneralajn())
         ttk.Label(vico2, text="CPU:").pack(side="left", padx=(20, 0))
-        self.etikedo_cpu_nuna = ttk.Label(vico2, text="(nuna — %)", width=11, anchor="center")
-        self.etikedo_cpu_nuna.pack(side="left", padx=(2, 2))
         self.skalo = ttk.Scale(vico2, from_=20, to=90, variable=self.var_cpu,
                                orient="horizontal", length=220, command=self._skalo_movita)
         self.skalo.pack(side="left", padx=4)
         self.etikedo_cpu = ttk.Label(vico2, text="", width=34)
         self.etikedo_cpu.pack(side="left")
         self._skalo_movita()
-        self._cpu_mezurilo = kerno.CpuMezurilo()
-        self._cpu_post = self.radiko.after(1200, self._mezuri_cpu_nunan)
+        self._cpu_post = None
 
         vico3 = ttk.Frame(supro)
         vico3.pack(fill="x", pady=(6, 2))
@@ -551,19 +553,6 @@ class Tekstrekonilo:
     # ------------------------------------------------------------------
     # CPU-glitilo
     # ------------------------------------------------------------------
-    def _mezuri_cpu_nunan(self):
-        """Ĝisdatigas «(nuna X %)» per la meza CPU-uzo ekde la antaŭa legado (/proc/stat)."""
-        self._cpu_post = None
-        try:
-            uzo = self._cpu_mezurilo.mezuri()
-            self.etikedo_cpu_nuna.config(text="(nuna %d %%)" % int(round(max(0.0, min(100.0, uzo)))))
-        except (OSError, ValueError, tk.TclError):
-            pass
-        try:
-            self._cpu_post = self.radiko.after(1200, self._mezuri_cpu_nunan)
-        except tk.TclError:
-            self._cpu_post = None
-
     def _skalo_movita(self, *_):
         valoro = int(round(self.var_cpu.get() / 5.0) * 5)
         kernoj = max(1, int(kerno.NPROC * valoro / 100.0))
@@ -994,6 +983,8 @@ class Tekstrekonilo:
         mankantaj = set()
         for e in markitaj:
             mankantaj.update(kerno.mankantaj_lingvoj(kerno.normigi_lingvojn(e.lingvoj or ĝeneralaj)))
+        if self.var_epo_nor_txt.get():
+            mankantaj.update(kerno.mankantaj_lingvoj(kerno.EPO_NOR_LINGVOJ))
         if mankantaj:
             if not self._montri_instaladon(sorted(mankantaj)):
                 return
@@ -1011,7 +1002,8 @@ class Tekstrekonilo:
         self.planilo = kerno.Planilo(
             markitaj, ĝeneralaj, int(round(self.var_cpu.get() / 5.0) * 5),
             {"devigi": self.var_devigi.get(), "verapdf": self.var_verapdf.get(),
-             "mrc": self.var_mrc.get()},
+             "mrc": self.var_mrc.get(),
+             "epo_nor_txt": self.var_epo_nor_txt.get()},
             self.protokolo, sciigi=lambda e: self.vico.put(("ero", e)),
             fine=lambda *a: self.vico.put(("fino",) + a),
             cpu_sciigi=lambda cpu, b: self.vico.put(("cpu", cpu, b)),
