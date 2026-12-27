@@ -34,6 +34,8 @@ except Exception:  # noqa: BLE001
     DND_COPY = "copy"
 
 KOLUMNOJ = (
+    ("antaŭ", "Antaŭ (MB)", 85),
+    ("post", "Post (MB)", 85),
     ("nomo", "Nomo", 300),
     ("speco", "Speco", 60),
     ("paĝoj", "Paĝoj", 55),
@@ -42,8 +44,6 @@ KOLUMNOJ = (
     ("lingvoj", "Lingvoj", 110),
     ("progreso", "Progreso", 220),
     ("stato", "Stato", 200),
-    ("antaŭ", "Antaŭ (MB)", 85),
-    ("post", "Post (MB)", 85),
 )
 
 
@@ -895,11 +895,12 @@ class Tekstrekonilo:
             progreso = ""
         lingvoj = e.lingvoj if e.lingvoj else self.var_lingvoj.get()
         stato = e.stato + (" — " + e.eraro if e.eraro else "")
-        return (e.nomo, "PDF" if e.speco == "pdf" else "bildoj",
+        return (kerno.teksto_mb(e.bajtoj_antaŭ) if e.bajtoj_antaŭ is not None else "",
+                kerno.teksto_mb(e.bajtoj_post),
+                e.nomo, "PDF" if e.speco == "pdf" else "bildoj",
                 e.paĝoj or "", e.teksto_bildoj() if e.klaso else "",
                 e.teksto_ocr() if e.klaso else "", lingvoj, progreso, stato,
-                kerno.teksto_mb(e.bajtoj_antaŭ) if e.bajtoj_antaŭ is not None else "",
-                kerno.teksto_mb(e.bajtoj_post))
+                )
 
     def _ĝisdatigi_vicon(self, e):
         if not e.iid or not self.arbo.exists(e.iid):
