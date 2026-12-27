@@ -34,7 +34,6 @@ except Exception:  # noqa: BLE001
     DND_COPY = "copy"
 
 KOLUMNOJ = (
-    ("marko", "✔", 34),
     ("nomo", "Nomo", 300),
     ("speco", "Speco", 60),
     ("paĝoj", "Paĝoj", 55),
@@ -386,7 +385,7 @@ class Tekstrekonilo:
             self.arbo.column(nomo, width=larĝo, minwidth=30,
                              stretch=nomo in ("nomo", "ocr", "stato"),
                              anchor="e" if nomo in ("antaŭ", "post") else
-                             ("center" if nomo in ("marko", "paĝoj", "speco") else "w"))
+                             ("center" if nomo in ("paĝoj", "speco") else "w"))
         rul = ttk.Scrollbar(kadro, orient="vertical", command=self.arbo.yview)
         self.rul_listo = rul
         rulx = ttk.Scrollbar(kadro, orient="horizontal", command=self.arbo.xview)
@@ -400,8 +399,6 @@ class Tekstrekonilo:
         self.arbo.tag_configure("laboras", background="#e8f0ff")
         self.arbo.tag_configure("farita", background="#e6f6e6")
         self.arbo.tag_configure("eraro", background="#fde4e4")
-        self.arbo.bind("<Button-1>", self._klako)
-        self.arbo.bind("<space>", lambda e: self._baskuli_elektitajn())
         self.arbo.bind("<Button-3>", self._dekstra_klako)
         self.arbo.bind("<Double-1>", self._duobla_klako)
         self.arbo.bind("<Control-a>", self._elekti_ĉion_liston)
@@ -418,8 +415,6 @@ class Tekstrekonilo:
         self.kunteksta.add_command(label="Uzi la ĝeneralajn lingvojn",
                                    command=self.forigi_proprajn_lingvojn)
         self.kunteksta.add_separator()
-        self.kunteksta.add_command(label="Marki", command=lambda: self._marki_elektitajn(True))
-        self.kunteksta.add_command(label="Malmarki", command=lambda: self._marki_elektitajn(False))
         self.kunteksta.add_command(label="Reanalizi", command=self.reanalizi_elektitajn)
         self.kunteksta.add_command(label="Redukti bildojn (originaloj → originaloj/)",
                                    command=lambda: self.redukti_bildojn(nur_elektitaj=True))
@@ -716,6 +711,7 @@ class Tekstrekonilo:
             if noto:
                 self.stato_konservenda = noto.lstrip(" ·")
                 self.var_stato.set(self.var_stato.get() + noto)
+            self._elekti_erojn(self.eroj)
             return len(self.eroj)
 
         # Listo jam plena: aldoni nur la novajn erojn
@@ -747,7 +743,7 @@ class Tekstrekonilo:
         self.var_stato.set(mesaĝo)
         self.protokolo("Faligitaj: %s → %s" % (", ".join(subtenataj)[:300], mesaĝo))
         if novaj:
-            self.arbo.see(novaj[0].iid)
+            self._elekti_erojn(novaj)
         self._konservi_staton()
         return len(novaj)
 
@@ -806,22 +802,22 @@ class Tekstrekonilo:
             kerno.prepari_sen_analizo(e, eliga)
             self._ĝisdatigi_vicon(e)
         self.var_stato.set("%d eroj aldonitaj · metadatumoj ne legitaj "
-                           "(premu «Legi metadatumojn» por la markitaj)" % len(eroj))
+                           "(premu «Legi metadatumojn» por la elektitaj)" % len(eroj))
         self.protokolo("Malfermita: %s (%d eroj, sen legi metadatumojn)"
                        % (", ".join(vojoj)[:300], len(eroj)))
+        self._elekti_erojn(self.eroj)
 
     def legi_metadatumojn(self):
         """Butono «Legi metadatumojn»: legas la metadatumojn de la markitaj eroj,
         unu post la alia, en fona fadeno."""
         if self._laboras():
             return
-        markitaj = [e for e in self.eroj if e.markita]
+        markitaj = self._ago_eroj("Legi metadatumojn")
         if not markitaj:
-            messagebox.showinfo("Legi metadatumojn", "Neniu ero estas markita.")
             return
         self._ŝalti_butonojn(False)
         self.butono_haltigi.config(state="disabled")
-        self.var_stato.set("Legas metadatumojn de %d markitaj eroj…" % len(markitaj))
+        self.var_stato.set("Legas metadatumojn de %d elektitaj eroj…" % len(markitaj))
         self.metadatumoj_fadeno = self._analizi_fone(markitaj, fini_butonojn=True)
 
     def _analizi_fone(self, eroj, fini_butonojn=False):
@@ -839,8 +835,8 @@ class Tekstrekonilo:
                 resumo[e.klaso] = resumo.get(e.klaso, 0) + 1
             self.protokolo("Analizo finita: " + ", ".join(
                 "%s %d" % (k or "?", n) for k, n in sorted(resumo.items())))
-            self.vico.put(("stato", "Pretas: %d eroj, %d markitaj."
-                           % (len(eroj), sum(1 for e in eroj if e.markita))))
+            self.vico.put(("stato", "Pretas: %d eroj, %d elektitaj."
+                           % (len(eroj), len(self._elektitaj()))))
             if fini_butonojn:
                 self.vico.put(("metadatumoj_fino",))
         fadeno = threading.Thread(target=laboro, daemon=True)
@@ -883,7 +879,7 @@ class Tekstrekonilo:
             progreso = ""
         lingvoj = e.lingvoj if e.lingvoj else self.var_lingvoj.get()
         stato = e.stato + (" — " + e.eraro if e.eraro else "")
-        return ("☑" if e.markita else "☐", e.nomo, "PDF" if e.speco == "pdf" else "bildoj",
+        return (e.nomo, "PDF" if e.speco == "pdf" else "bildoj",
                 e.paĝoj or "", e.teksto_bildoj() if e.klaso else "",
                 e.teksto_ocr() if e.klaso else "", lingvoj, progreso, stato,
                 kerno.teksto_mb(e.bajtoj_antaŭ) if e.bajtoj_antaŭ is not None else "",
@@ -893,8 +889,6 @@ class Tekstrekonilo:
         if not e.iid or not self.arbo.exists(e.iid):
             return
         etikedoj = []
-        if not e.markita:
-            etikedoj.append("malmarkita")
         if e.stato.startswith(("laboras", "paŭzita")):
             etikedoj.append("laboras")
         elif e.stato.startswith("farita"):
@@ -905,6 +899,26 @@ class Tekstrekonilo:
 
     def _elektitaj(self):
         return [self.eroj_laŭ_iid[i] for i in self.arbo.selection() if i in self.eroj_laŭ_iid]
+
+    def _elekti_erojn(self, eroj):
+        """Elektas (reliefigas) ĝuste la donitajn erojn en la listo."""
+        iids = [e.iid for e in eroj if e.iid and self.arbo.exists(e.iid)]
+        self.arbo.selection_set(iids)
+        if iids:
+            self.arbo.focus(iids[0])
+            self.arbo.see(iids[0])
+
+    def _ago_eroj(self, ago):
+        """Eroj por ago (OCR, Krei ocr.txt, Redukti, Legi metadatumojn): la elektitaj.
+        La aro estas fiksita je la komenco de la ago. Se nenio estas elektita,
+        la ago faras nenion kaj tion diras en la stata breto kaj la protokolo."""
+        elektitaj = self._elektitaj()
+        if not elektitaj:
+            mesaĝo = ("%s: neniu ero estas elektita. Elektu erojn en la listo "
+                      "(Stir/Maj = pluraj, Stir+A = ĉiuj)." % ago)
+            self.var_stato.set(mesaĝo)
+            self.protokolo(mesaĝo)
+        return elektitaj
 
     def _klako(self, evento):
         if self.arbo.identify("region", evento.x, evento.y) != "cell":
@@ -945,10 +959,19 @@ class Tekstrekonilo:
             self.arbo.selection_set(iid)
         self.kunteksta.tk_popup(evento.x_root, evento.y_root)
 
+    def _kolumna_nomo(self, evento):
+        kol = self.arbo.identify_column(evento.x)
+        try:
+            return KOLUMNOJ[int(kol[1:]) - 1][0]
+        except (ValueError, IndexError):
+            return ""
+
     def _duobla_klako(self, evento):
-        if self.arbo.identify_column(evento.x) == "#7":
+        if self.arbo.identify("region", evento.x, evento.y) != "cell":
+            return
+        if self._kolumna_nomo(evento) == "lingvoj":
             self.agordi_lingvojn()
-        elif self.arbo.identify_column(evento.x) != "#1":
+        else:
             self._malfermi(False)
 
     def agordi_lingvojn(self):
@@ -1048,9 +1071,8 @@ class Tekstrekonilo:
     def rekoni(self):
         if self._laboras():
             return
-        markitaj = [e for e in self.eroj if e.markita]
+        markitaj = self._ago_eroj("OCR")
         if not markitaj:
-            messagebox.showinfo("Rekoni OCR", "Neniu ero estas markita.")
             return
         # averti=False: la kontrolon de mankantaj lingvoj (kun dialogo) faras
         # la buklo sube por ĉiuj markitaj eroj, do ne aperas du dialogoj.
@@ -1094,9 +1116,8 @@ class Tekstrekonilo:
         por la markitaj eroj, sen krei nek anstataŭigi la OCR-PDF-on."""
         if self._laboras():
             return
-        markitaj = [e for e in self.eroj if e.markita]
+        markitaj = self._ago_eroj("Krei ocr.txt")
         if not markitaj:
-            messagebox.showinfo("Krei ocr.txt", "Neniu ero estas markita.")
             return
         ĝeneralaj = self._normigi_ĝeneralajn(averti=False)
         for e in markitaj:
@@ -1123,23 +1144,14 @@ class Tekstrekonilo:
     def redukti_bildojn(self, nur_elektitaj=False):
         if self._laboras():
             return
-        if nur_elektitaj:
-            fonto = self._elektitaj()
-        else:
-            fonto = [e for e in self.eroj if e.markita]
-            # PDF-oj kun teksta tavolo ne estas markitaj defaŭlte: se la uzanto
-            # elektis (reliefigis) PDF-ojn en la listo, inkluzivu ilin ankaŭ.
-            for e in self._elektitaj():
-                if e.speco == "pdf" and not any(e is f for f in fonto):
-                    fonto.append(e)
+        fonto = self._ago_eroj("Redukti bildojn")
+        if not fonto:
+            return
         bildaj = [e for e in fonto if e.speco in ("bildoj", "pdf")]
         if not bildaj:
             messagebox.showinfo(
                 "Redukti bildojn",
-                "Neniu dosierujo kun bildoj nek PDF estas %s.\n\n"
-                "Malfermu dosierujon kun bildoj aŭ PDF-ojn (menuo «Malfermi») aŭ trenu ilin "
-                "en la liston. PDF-ojn vi ankaŭ povas elekti en la listo aŭ uzi la dekstran klakon."
-                % ("elektita" if nur_elektitaj else "markita"))
+                "Neniu el la elektitaj eroj estas dosierujo kun bildoj aŭ PDF.")
             return
         n_pdf = sum(1 for e in bildaj if e.speco == "pdf")
         n_dos = len(bildaj) - n_pdf
