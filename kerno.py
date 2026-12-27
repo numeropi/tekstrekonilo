@@ -579,10 +579,16 @@ def pdf_teksta_tavolo(vojo):
                    % (paĝoj, n_tiparoj, signoj, mezumo))
 
 
-def serĉi_erojn(radiko):
-    """Trovas la erojn sub dosierujo: ĉiu PDF, kaj ĉiu dosierujo kun bildoj."""
+def serĉi_erojn(radiko, rekursie=True):
+    """Trovas la erojn sub dosierujo: ĉiu PDF, kaj ĉiu dosierujo kun bildoj.
+
+    rekursie=False: nur la enhavo rekte en la dosierujo (la PDF-oj rekte en ĝi,
+    kaj la dosierujo mem se ĝi enhavas bildojn); la subdosierujoj estas
+    preterlasataj. Uzata kiam oni faligas aŭ malfermas dosierujon."""
     eroj = []
     for dosierujo, subdosierujoj, dosieroj in os.walk(radiko):
+        if not rekursie:
+            subdosierujoj[:] = []
         subdosierujoj[:] = sorted(
             [d for d in subdosierujoj
              if not d.startswith((".", "_")) and not d.endswith(".borrar")

@@ -683,7 +683,7 @@ class Tekstrekonilo:
         """Aldonos faligitajn dosierojn/dosierujojn al la listo.
 
         Samaj reguloj kiel la menuo «Malfermi»: dosierujo → ĉiuj PDF-oj kaj
-        dosierujoj kun bildoj sub ĝi (kerno.serĉi_erojn); PDF → unu ero.
+        dosierujoj kun bildoj rekte en ĝi (kerno.serĉi_erojn, sen subdosierujoj); PDF → unu ero.
         Se la listo estas malplena, kondutas ekzakte kiel la menuo (ŝargi).
         Se la listo jam havas erojn, la novaj estas ALDONATAJ al la fino
         (sen duoblaĵoj), por ne perdi la jam listigitajn.
@@ -723,7 +723,7 @@ class Tekstrekonilo:
         novaj, duoblaj = [], 0
         for v in subtenataj:
             if os.path.isdir(v):
-                kandidatoj = kerno.serĉi_erojn(v)
+                kandidatoj = kerno.serĉi_erojn(v, rekursie=False)
             else:
                 kandidatoj = [kerno.Ero(v, "pdf")]
             for e in kandidatoj:
@@ -782,13 +782,13 @@ class Tekstrekonilo:
         vojoj = [os.path.abspath(v) for v in vojoj]
         if len(vojoj) == 1 and os.path.isdir(vojoj[0]):
             self.radika_dosierujo = vojoj[0]
-            eroj = kerno.serĉi_erojn(vojoj[0])
+            eroj = kerno.serĉi_erojn(vojoj[0], rekursie=False)
         else:
             self.radika_dosierujo = os.path.dirname(vojoj[0])
             eroj = []
             for v in vojoj:
                 if os.path.isdir(v):
-                    eroj.extend(kerno.serĉi_erojn(v))
+                    eroj.extend(kerno.serĉi_erojn(v, rekursie=False))
                 elif v.lower().endswith(".pdf"):
                     eroj.append(kerno.Ero(v, "pdf"))
         self.protokolo.ŝanĝi_vojon(os.path.join(self.radika_dosierujo, kerno.PROTOKOLA_NOMO))
