@@ -305,10 +305,15 @@ class Tekstrekonilo:
         self.radiko.bind_all("<Control-q>", lambda e: self.fermi())
 
     def _konstrui_suprajn(self):
-        supro = ttk.Frame(self.radiko, padding=(8, 6, 8, 2))
-        supro.pack(fill="x")
+        # Pestaĝoj «OCR» kaj «Redukti» supre; la komunaj elementoj (CPU, Haltigi,
+        # Eligo) estas sub ili kaj videblas en ambaŭ pestaĝoj.
+        self.kajero = ttk.Notebook(self.radiko)
+        self.kajero.pack(fill="x", padx=8, pady=(6, 0))
 
-        vico1 = ttk.Frame(supro)
+        # ---- pestaĝo OCR ----
+        ocr = ttk.Frame(self.kajero, padding=(8, 6, 8, 4))
+        self.langeto_ocr = ocr
+        vico1 = ttk.Frame(ocr)
         vico1.pack(fill="x")
         ttk.Checkbutton(vico1, text="Dormigi komputilon post fino",
                         variable=self.var_dormigi).pack(side="left")
@@ -319,7 +324,7 @@ class Tekstrekonilo:
         ttk.Checkbutton(vico1, text="Kontroli PDF/A (veraPDF)",
                         variable=self.var_verapdf).pack(side="left", padx=(14, 0))
 
-        vico1b = ttk.Frame(supro)
+        vico1b = ttk.Frame(ocr)
         vico1b.pack(fill="x", pady=(4, 0))
         ttk.Checkbutton(
             vico1b,
@@ -330,14 +335,43 @@ class Tekstrekonilo:
             text="Krei *.ocr.<lingvoj>.*.txt",
             variable=self.var_epo_nor_txt).pack(side="left", padx=(14, 0))
 
-        vico2 = ttk.Frame(supro)
-        vico2.pack(fill="x", pady=(6, 0))
-        ttk.Label(vico2, text="Lingvoj por rekoni:").pack(side="left")
-        self.eniro_lingvoj = ttk.Entry(vico2, textvariable=self.var_lingvoj, width=22)
+        vico_l = ttk.Frame(ocr)
+        vico_l.pack(fill="x", pady=(6, 0))
+        ttk.Label(vico_l, text="Lingvoj por rekoni:").pack(side="left")
+        self.eniro_lingvoj = ttk.Entry(vico_l, textvariable=self.var_lingvoj, width=22)
         self.eniro_lingvoj.pack(side="left", padx=(4, 4))
         self.eniro_lingvoj.bind("<FocusOut>", lambda e: self._normigi_ĝeneralajn())
         self.eniro_lingvoj.bind("<Return>", lambda e: self._normigi_ĝeneralajn())
-        ttk.Label(vico2, text="CPU:").pack(side="left", padx=(20, 0))
+        ttk.Button(vico_l, text="Aŭtodetekti lingvojn (elektitaj)",
+                   command=self.aŭtodetekti_elektitajn).pack(side="left", padx=(18, 0))
+
+        vico_b = ttk.Frame(ocr)
+        vico_b.pack(fill="x", pady=(6, 2))
+        self.butono_rekoni = ttk.Button(vico_b, text="Rekoni", command=self.rekoni)
+        self.butono_rekoni.pack(side="left")
+        self.butono_ocr_txt = ttk.Button(vico_b, text="Krei ocr.txt", command=self.krei_ocr_txt)
+        self.butono_ocr_txt.pack(side="left", padx=(6, 0))
+        self.kajero.add(ocr, text="OCR")
+
+        # ---- pestaĝo Redukti ----
+        red = ttk.Frame(self.kajero, padding=(8, 6, 8, 4))
+        self.langeto_redukti = red
+        vico_r = ttk.Frame(red)
+        vico_r.pack(fill="x")
+        self.butono_redukti = ttk.Button(vico_r, text="⬇ Redukti bildojn",
+                                         command=self.redukti_bildojn)
+        self.butono_redukti.pack(side="left")
+        self.butono_metadatumoj = ttk.Button(vico_r, text="Legi metadatumojn",
+                                             command=self.legi_metadatumojn)
+        self.butono_metadatumoj.pack(side="left", padx=(6, 0))
+        self.kajero.add(red, text="Redukti")
+
+        # ---- komunaj elementoj ----
+        supro = ttk.Frame(self.radiko, padding=(8, 4, 8, 2))
+        supro.pack(fill="x")
+        vico2 = ttk.Frame(supro)
+        vico2.pack(fill="x")
+        ttk.Label(vico2, text="CPU:").pack(side="left")
         self.etikedo_cpu_nuna = ttk.Label(vico2, text="(nuna — %)", width=11, anchor="center")
         self.etikedo_cpu_nuna.pack(side="left", padx=(2, 2))
         self.skalo = ttk.Scale(vico2, from_=20, to=90, variable=self.var_cpu,
@@ -348,25 +382,10 @@ class Tekstrekonilo:
         self._skalo_movita()
         self._cpu_mezurilo = kerno.CpuMezurilo()
         self._cpu_post = self.radiko.after(1200, self._mezuri_cpu_nunan)
-
-        vico3 = ttk.Frame(supro)
-        vico3.pack(fill="x", pady=(6, 2))
-        self.butono_rekoni = ttk.Button(vico3, text="OCR", command=self.rekoni)
-        self.butono_rekoni.pack(side="left")
-        self.butono_redukti = ttk.Button(vico3, text="⬇ Redukti bildojn",
-                                         command=self.redukti_bildojn)
-        self.butono_redukti.pack(side="left", padx=(6, 0))
-        self.butono_ocr_txt = ttk.Button(vico3, text="Krei ocr.txt", command=self.krei_ocr_txt)
-        self.butono_ocr_txt.pack(side="left", padx=(6, 0))
-        self.butono_metadatumoj = ttk.Button(vico3, text="Legi metadatumojn",
-                                             command=self.legi_metadatumojn)
-        self.butono_metadatumoj.pack(side="left", padx=(6, 0))
-        self.butono_haltigi = ttk.Button(vico3, text="■ Haltigi", command=self.haltigi,
+        self.butono_haltigi = ttk.Button(vico2, text="■ Haltigi", command=self.haltigi,
                                          state="disabled")
-        self.butono_haltigi.pack(side="left", padx=(6, 18))
-        ttk.Button(vico3, text="Aŭtodetekti lingvojn (elektitaj)",
-                   command=self.aŭtodetekti_elektitajn).pack(side="left", padx=(18, 0))
-        self.etikedo_eligo = ttk.Label(vico3, text="", foreground="#555")
+        self.butono_haltigi.pack(side="left", padx=(12, 0))
+        self.etikedo_eligo = ttk.Label(vico2, text="", foreground="#555")
         self.etikedo_eligo.pack(side="right")
 
     def _konstrui_centron(self):
