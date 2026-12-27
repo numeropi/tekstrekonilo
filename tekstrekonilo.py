@@ -1058,8 +1058,6 @@ class Tekstrekonilo:
         mankantaj = set()
         for e in markitaj:
             mankantaj.update(kerno.mankantaj_lingvoj(kerno.normigi_lingvojn(e.lingvoj or ĝeneralaj)))
-        if self.var_epo_nor_txt.get():
-            mankantaj.update(kerno.mankantaj_lingvoj(kerno.EPO_NOR_LINGVOJ))
         if mankantaj:
             if not self._montri_instaladon(sorted(mankantaj)):
                 return
@@ -1101,20 +1099,12 @@ class Tekstrekonilo:
             messagebox.showinfo("Krei ocr.txt", "Neniu ero estas markita.")
             return
         ĝeneralaj = self._normigi_ĝeneralajn(averti=False)
-        mankantaj = set(kerno.mankantaj_lingvoj(kerno.EPO_NOR_LINGVOJ))
-        if mankantaj:
-            if not self._montri_instaladon(sorted(mankantaj)):
-                return
-        if not kerno.OCRMYPDF:
-            messagebox.showerror("Mankas ocrmypdf", "ocrmypdf ne troviĝis (atendita en %s)."
-                                 % kerno.VENV_BIN)
-            return
         for e in markitaj:
             e.stato, e.progreso, e.farita_paĝoj, e.eraro = "atendas tekston", 0.0, 0, ""
             self._ĝisdatigi_vicon(e)
         self.protokolo("tail -f %s" % self.protokolo.vojo)
-        self.protokolo("Krei ocr.txt: nur %s (%s), sen krei nek anstataŭigi OCR-PDF-ojn"
-                       % (kerno.EPO_NOR_SUFIKSO, kerno.EPO_NOR_LINGVOJ), kruda=True)
+        self.protokolo("Krei ocr.txt: nur .ocr.<lingvoj>.txt (lingvoj el la metadatumoj de la PDF), "
+                       "sen krei nek anstataŭigi OCR-PDF-ojn", kruda=True)
         kerno.prepari_markojn_de_laboro(markitaj)
         self.planilo = kerno.Planilo(
             markitaj, ĝeneralaj, int(round(self.var_cpu.get() / 5.0) * 5),
@@ -1128,7 +1118,7 @@ class Tekstrekonilo:
         self.eta_kalkulilo = EtaKalkulilo("ocr.txt")
         self._lasta_titola_ĝisdatigo = 0.0
         self._agordi_titolon(self.eta_kalkulilo.ĝisdatigi(markitaj, paŭzita=False))
-        self.var_stato.set("Kreas %s por %d eroj…" % (kerno.EPO_NOR_SUFIKSO, len(markitaj)))
+        self.var_stato.set("Kreas .ocr.<lingvoj>.txt por %d eroj…" % len(markitaj))
 
     def redukti_bildojn(self, nur_elektitaj=False):
         if self._laboras():

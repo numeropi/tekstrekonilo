@@ -326,8 +326,46 @@ EPO_NOR_LINGVOJ = "epo+nor"
 EPO_NOR_SUFIKSO = ".ocr.epo.nor.txt"
 
 
-def vojo_de_epo_nor_teksto(ero):
-    """<fonto>.ocr.epo.nor.txt apud la fonto.
+def sufikso_de_ocr_teksto(lingvoj):
+    """.ocr.<lingvoj>.txt kun la lingvoj apartigitaj per punktoj: epo+swe → .ocr.epo.swe.txt."""
+    lingvoj = normigi_lingvojn(lingvoj or "epo")
+    return ".ocr." + lingvoj.replace("+", ".") + ".txt"
+
+
+def lingvoj_el_metadatumoj(pdf):
+    """Lingvoj de la OCR laŭ la metadatumoj de la PDF (ba:ocrRecepto «langs=…»).
+
+    Redonas ekz. «epo+swe», aŭ "" se la PDF ne havas tiun informon."""
+    teksto = ""
+    try:
+        kodo, el, _ = ruli(["exiftool", "-s3", "-XMP-ba:OcrRecepto", pdf], 120)
+        if kodo == 0:
+            teksto = el
+    except Exception:  # noqa: BLE001
+        teksto = ""
+    if "langs=" not in teksto:
+        # sen exiftool: serĉi en la XMP (kutime ne kunpremita), po pecoj
+        try:
+            with open(pdf, "rb") as f:
+                resto = b""
+                while True:
+                    peco = f.read(4 << 20)
+                    if not peco:
+                        break
+                    datumoj = resto + peco
+                    m = re.search(rb"ocrRecepto[^<]{0,400}?langs=([A-Za-z0-9_+]+)", datumoj)
+                    if m:
+                        return m.group(1).decode("ascii", "replace")
+                    resto = datumoj[-600:]
+        except OSError:
+            return ""
+        return ""
+    m = re.search(r"langs=([A-Za-z0-9_+]+)", teksto)
+    return m.group(1) if m else ""
+
+
+def vojo_de_epo_nor_teksto(ero, lingvoj=None):
+    """<fonto>.ocr.<lingvoj>.txt apud la fonto (sen lingvoj: la malnova .ocr.epo.nor.txt).
 
     PDF: samnoma dosiero apud la PDF (sen la sufikso .pdf).
     Bilda dosierujo: apud la dosierujo (en ĝia patra dosierujo), kun ĝia nomo.
@@ -335,7 +373,7 @@ def vojo_de_epo_nor_teksto(ero):
     vojo = ero.vojo.rstrip("/") or ero.vojo
     if ero.speco == "pdf":
         vojo = os.path.splitext(vojo)[0]
-    return vojo + EPO_NOR_SUFIKSO
+    return vojo + (sufikso_de_ocr_teksto(lingvoj) if lingvoj else EPO_NOR_SUFIKSO)
 
 
 def kalkuli_eligon(ero, eliga_dosierujo):
@@ -1238,18 +1276,21 @@ class Laboro(threading.Thread):
 
     # --- teksta dosiero <fonto>.ocr.epo.nor.txt (epo+nor) -------------------
     def _ruli_kroman_ocr(self, enigo, kromflanko, tmp):
-        """Aparta OCR per epo+nor nur por la teksta kromdosiero (kiam la ĉefa
-        OCR uzis aliajn lingvojn aŭ --skip-text). La PDF de tiu ĉi rulo estas
+        """Aparta OCR per la lingvoj de la ero nur por la teksta kromdosiero
+        (kiam la ĉefa rulo ne rekonis la paĝojn, ekz. --skip-text, kaj la
+        ekzistanta teksto ne estis elprenebla). La PDF de tiu ĉi rulo estas
         forĵetata. Redonas True se la kromdosiero estis kreita."""
         ero = self.ero
+        lingvoj = self.lingvoj
+        sufikso = sufikso_de_ocr_teksto(lingvoj)
         forĵeti = os.path.join(tmp, "epo_nor_forĵeti.pdf")
-        komando = ["nice", "-n", "10", OCRMYPDF, "-l", EPO_NOR_LINGVOJ,
+        komando = ["nice", "-n", "10", OCRMYPDF, "-l", lingvoj,
                    "--jobs", str(self.taskoj), "--optimize", "0",
                    "--tesseract-pagesegmode", "3", "--tesseract-timeout", "3600",
                    "--force-ocr", "--output-type", "pdf",
                    "--sidecar", kromflanko, enigo, forĵeti]
-        self.protokolo("[%s] kroma OCR %s por %s" % (ero.nomo, EPO_NOR_LINGVOJ, EPO_NOR_SUFIKSO))
-        ero.stato = "teksto %s" % EPO_NOR_LINGVOJ
+        self.protokolo("[%s] kroma OCR %s por %s" % (ero.nomo, lingvoj, sufikso))
+        ero.stato = "teksto %s" % lingvoj
         self.sciigi(ero)
         mediumo = dict(os.environ, OMP_THREAD_LIMIT="1", PYTHONUNBUFFERED="1")
         self.procezo = subprocess.Popen(
@@ -1268,43 +1309,57 @@ class Laboro(threading.Thread):
             return False
         if kodo != 0 or not os.path.isfile(kromflanko):
             self.protokolo("[%s] averto: kroma OCR %s malsukcesis (kodo %s): %s"
-                           % (ero.nomo, EPO_NOR_LINGVOJ, kodo, " | ".join(eliro[-3:])))
+                           % (ero.nomo, lingvoj, kodo, " | ".join(eliro[-3:])))
             return False
         return True
 
     def _konservi_epo_nor_tekston(self, tmp, enigo, kromflanko, el_ĉefa):
-        """Skribas ekzakte unu <fonto>.ocr.epo.nor.txt apud la fonton.
+        """Skribas ekzakte unu <fonto>.ocr.<lingvoj>.txt apud la fonton, kun la
+        lingvoj de la ero (Lingvoj de la ero, aŭ la ĝeneralaj).
 
-        el_ĉefa: la ĉefa ocrmypdf-rulo jam kreis la kromdosieron (lingvoj
-        epo+nor kaj sen --skip-text). Alie rulas apartan OCR-on per epo+nor.
+        el_ĉefa: la ĉefa ocrmypdf-rulo jam kreis la kromdosieron (samaj lingvoj,
+        sen --skip-text). Kun --skip-text la ekzistanta teksto estas elprenata
+        per pdftotext -layout el la eliga PDF. Alie rulas apartan OCR-on per la
+        lingvoj de la ero.
         Fiasko ĉi tie ne malsukcesigas la PDF-eligon; ĝi nur estas protokolata.
         """
         ero = self.ero
+        lingvoj = self.lingvoj
+        sufikso = sufikso_de_ocr_teksto(lingvoj)
         try:
             if not (el_ĉefa and os.path.isfile(kromflanko)):
-                if not self._ruli_kroman_ocr(enigo, kromflanko, tmp):
+                elprenita = False
+                if getattr(self, "reĝimo_fina", "") == "skip" and os.path.isfile(ero.eligo):
+                    kodo, _, _ = ruli(["pdftotext", "-layout", ero.eligo, kromflanko], 1800)
+                    elprenita = (kodo == 0 and os.path.isfile(kromflanko)
+                                 and os.path.getsize(kromflanko) > 0)
+                    if elprenita:
+                        self.protokolo("[%s] --skip-text: ekzistanta teksto elprenita per "
+                                       "pdftotext -layout por %s" % (ero.nomo, sufikso))
+                if not elprenita and not self._ruli_kroman_ocr(enigo, kromflanko, tmp):
                     if self.haltigita:
                         ero.stato = "haltigita"
                         self.protokolo("[%s] haltigita de la uzanto" % ero.nomo)
                     else:
                         ero.epo_nor_eraro = True
                     return
-            celo = vojo_de_epo_nor_teksto(ero)
+            celo = vojo_de_epo_nor_teksto(ero, lingvoj)
             provizora = celo + ".tmp"
             shutil.copyfile(kromflanko, provizora)
             os.replace(provizora, celo)
             ero.epo_nor_teksto = celo
             self.protokolo("[%s] teksto %s → %s (%d bajtoj)"
-                           % (ero.nomo, EPO_NOR_LINGVOJ, celo, os.path.getsize(celo)))
+                           % (ero.nomo, lingvoj, celo, os.path.getsize(celo)))
         except Exception as e:  # noqa: BLE001
             ero.epo_nor_eraro = True
-            self.protokolo("[%s] averto: %s ne skribita: %s" % (ero.nomo, EPO_NOR_SUFIKSO, e))
+            self.protokolo("[%s] averto: %s ne skribita: %s" % (ero.nomo, sufikso, e))
 
 
     def _elpreni_ekzistantan_tekston(self):
-        """Se la PDF jam havas tekstan tavolon, skribas <fonto>.ocr.epo.nor.txt
-        per pdftotext -layout (sen OCR). Redonas "farita", "sen_teksto" aŭ
-        "pdftotext_malsukcesis"."""
+        """Se la PDF jam havas tekstan tavolon, skribas <fonto>.ocr.<lingvoj>.txt
+        per pdftotext -layout (sen OCR). La lingvoj venas el la metadatumoj de
+        la PDF (ba:ocrRecepto langs=…); se mankas, el la Lingvoj de la ero aŭ
+        la ĝeneralaj. Redonas "farita", "sen_teksto" aŭ "pdftotext_malsukcesis"."""
         ero = self.ero
         try:
             havas, priskribo = pdf_teksta_tavolo(ero.vojo)
@@ -1313,7 +1368,15 @@ class Laboro(threading.Thread):
         if not havas:
             self.protokolo("[%s] sen teksta tavolo (%s)" % (ero.nomo, priskribo))
             return "sen_teksto"
-        celo = vojo_de_epo_nor_teksto(ero)
+        lingvoj = lingvoj_el_metadatumoj(ero.vojo)
+        if lingvoj:
+            lingvoj = normigi_lingvojn(lingvoj)
+            self.protokolo("[%s] lingvoj el la metadatumoj: %s" % (ero.nomo, lingvoj))
+        else:
+            lingvoj = self.lingvoj
+            self.protokolo("[%s] metadatumoj sen lingvoj; uzas %s" % (ero.nomo, lingvoj))
+        sufikso = sufikso_de_ocr_teksto(lingvoj)
+        celo = vojo_de_epo_nor_teksto(ero, lingvoj)
         provizora = celo + ".tmp"
         ero.stato = "elprenas tekston (pdftotext)"
         self.sciigi(ero)
@@ -1328,7 +1391,7 @@ class Laboro(threading.Thread):
         ero.epo_nor_teksto = celo
         ero.progreso = 1.0
         ero.farita_paĝoj = ero.paĝoj
-        ero.stato = "farita · +" + EPO_NOR_SUFIKSO
+        ero.stato = "farita · +" + sufikso
         self.protokolo("[%s] vojo: pdftotext -layout (jam havas tekstan tavolon: %s) → %s (%d bajtoj)"
                        % (ero.nomo, priskribo, celo, os.path.getsize(celo)))
         self.protokolo("[%s] FARITA (nur teksto) en %s → %s"
@@ -1365,7 +1428,7 @@ class Laboro(threading.Thread):
         ero.stato = "ERARO"
         ero.eraro = mesaĝo
         self.protokolo("[%s] ERARO: %s (neniu OCR farita, neniu %s kreita)"
-                       % (ero.nomo, mesaĝo, EPO_NOR_SUFIKSO))
+                       % (ero.nomo, mesaĝo, ".ocr.<lingvoj>.txt"))
 
     def _fari(self, tmp):
         certigi_analizon(self.ero, protokolo=self.protokolo)
@@ -1398,8 +1461,8 @@ class Laboro(threading.Thread):
         for provo in range(6):
             # La kromdosiero de la ĉefa rulo taŭgas nur se ĝi uzas epo+nor kaj
             # vere rekonas la paĝojn (kun --skip-text ĝi enhavus nur «OCR skipped»).
-            sidecar_en_ĉefa = (volas_txt and self.lingvoj == EPO_NOR_LINGVOJ
-                               and reĝimo != "skip")
+            # la ĉefa rulo uzas la lingvojn de la ero, do ĝia kromdosiero taŭgas
+            sidecar_en_ĉefa = volas_txt and reĝimo != "skip"
             if os.path.exists(kromflanko):
                 os.remove(kromflanko)
             komando = self._komando(enigo, provizora, reĝimo,
@@ -1449,6 +1512,7 @@ class Laboro(threading.Thread):
                                    "per --jobs 1" % (ero.nomo, kodo))
                 continue
             break
+        self.reĝimo_fina = reĝimo
         if kodo != 0 or not os.path.exists(provizora):
             if reprovoj_kodo7:
                 self._protokoli_kaŭzon(kodo)
@@ -1504,9 +1568,9 @@ class Laboro(threading.Thread):
 
         ero.stato = "farita" + (" · " + ero.pdfa if ero.pdfa else "")
         if getattr(ero, "epo_nor_teksto", ""):
-            ero.stato += " · +" + EPO_NOR_SUFIKSO
+            ero.stato += " · +" + sufikso_de_ocr_teksto(self.lingvoj)
         elif getattr(ero, "epo_nor_eraro", False):
-            ero.stato += " · " + EPO_NOR_SUFIKSO + " ERARO"
+            ero.stato += " · " + sufikso_de_ocr_teksto(self.lingvoj) + " ERARO"
         ero.eligo_dato = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         ero.bajtoj_post = kalkuli_bajtojn_post_ocr(ero)
         self.protokolo("[%s] FARITA en %s → %s (Antaŭ %s → Post %s)"
@@ -1691,7 +1755,7 @@ class Planilo(threading.Thread):
             resumo = "ERARO: haltigita de la uzanto (%d/%d faritaj)" % (faritaj, len(self.eroj))
         elif self.opcioj.get("nur_teksto"):
             resumo = "FINITA (nur teksto): %d %s kreitaj, %d fiaskoj, en %s" % (
-                faritaj, EPO_NOR_SUFIKSO, eraroj, daŭro_teksto(time.time() - self.komenco))
+                faritaj, ".ocr.<lingvoj>.txt", eraroj, daŭro_teksto(time.time() - self.komenco))
         else:
             resumo = "FINITA: %d PDF faritaj, %d fiaskoj, en %s" % (
                 faritaj, eraroj, daŭro_teksto(time.time() - self.komenco))
