@@ -364,9 +364,6 @@ class Tekstrekonilo:
         self.butono_haltigi = ttk.Button(vico3, text="■ Haltigi", command=self.haltigi,
                                          state="disabled")
         self.butono_haltigi.pack(side="left", padx=(6, 18))
-        ttk.Button(vico3, text="Marki ĉiujn", command=lambda: self.marki_ĉiujn(True)).pack(side="left")
-        ttk.Button(vico3, text="Malmarki ĉiujn",
-                   command=lambda: self.marki_ĉiujn(False)).pack(side="left", padx=4)
         ttk.Button(vico3, text="Aŭtodetekti lingvojn (elektitaj)",
                    command=self.aŭtodetekti_elektitajn).pack(side="left", padx=(18, 0))
         self.etikedo_eligo = ttk.Label(vico3, text="", foreground="#555")
