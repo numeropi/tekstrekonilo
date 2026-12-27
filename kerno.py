@@ -2672,6 +2672,247 @@ def libera_originala_pdf_vojo(pdf):
     return celo
 
 
+# ---------------------------------------------------------------------------
+# PDF-oj denaske ciferecaj (InDesign k.s.): redukto per Ghostscript pdfwrite
+# ---------------------------------------------------------------------------
+
+GS_MINIMUM_ŜPARO = 0.05      # anstataŭigu nur se la rezulto estas almenaŭ 5 % pli malgranda
+GS_OCR_PRODUKTANTOJ = ("abbyy", "finereader", "ocrmypdf", "tesseract", "scan", "kofax", "omnipage")
+
+
+def _pdf_bildolistoj(pdf_vojo):
+    """pdfimages -list → listo de dict (nur tipo «image», sen smask/stencil)."""
+    kodo, el, _ = ruli(["pdfimages", "-list", pdf_vojo], 600)
+    bildoj = []
+    if kodo != 0:
+        return bildoj
+    for linio in el.splitlines()[2:]:
+        p = linio.split()
+        if len(p) < 14 or p[2] != "image":
+            continue
+        try:
+            bildoj.append({"w": int(p[3]), "h": int(p[4]), "enc": p[8],
+                           "xppi": float(p[12]), "yppi": float(p[13])})
+        except ValueError:
+            continue
+    return bildoj
+
+
+def pdf_bilda_distingivo(pdf_vojo):
+    """Tipa distingivo (ppi) de la signifaj bildoj: mediana x/y-ppi, ignorante
+    etajn bildojn (malpli ol 200 px je iu flanko aŭ malpli ol 90 000 rastrumeroj).
+    Redonas (ppi aŭ None, nombro de signifaj bildoj)."""
+    valoroj = []
+    for b in _pdf_bildolistoj(pdf_vojo):
+        if min(b["w"], b["h"]) < 200 or b["w"] * b["h"] < 90000:
+            continue
+        ppi = (b["xppi"] + b["yppi"]) / 2.0
+        if ppi > 0:
+            valoroj.append(ppi)
+    if not valoroj:
+        return None, 0
+    valoroj.sort()
+    n = len(valoroj)
+    mediana = valoroj[n // 2] if n % 2 else (valoroj[n // 2 - 1] + valoroj[n // 2]) / 2.0
+    return mediana, n
+
+
+def gs_agordo_laŭ_distingivo(ppi):
+    """Sekva PLI MALALTA antaŭagordo de Ghostscript.
+    /printer kaj /prepress = 300 ppi, /ebook = 150, /screen = 72.
+    ≥ ~290 → /ebook; ~140 … < 290 → /screen; ≤ ~85 aŭ sen rastrumaj bildoj →
+    None (neniu malgrandigo de bildoj, nur senperda optimumigo)."""
+    if ppi is None:
+        return None
+    if ppi >= 280:          # ~300 kun tolero (ankaŭ 285)
+        return "/ebook"
+    if ppi >= 140:
+        return "/screen"
+    if ppi > 85:
+        return "/screen"
+    return None
+
+
+def pdf_denaske_cifereca(pdf_vojo, pdf, np):
+    """Ĉu la PDF estas denaske cifereca (vera teksto, ne OCR; ne paĝgrandaj skanaĵoj)?
+    Redonas (jes, kialo)."""
+    produktanto = ""
+    try:
+        info = pdf.docinfo
+        produktanto = "%s %s" % (info.get("/Producer", ""), info.get("/Creator", ""))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
+            produktanto += " " + str(meta.get("xmp:CreatorTool", ""))
+    except Exception:  # noqa: BLE001
+        pass
+    mal = produktanto.lower()
+    if any(k in mal for k in GS_OCR_PRODUKTANTOJ):
+        return False, "produktita de OCR-ilo (%s)" % produktanto.strip()
+    _, tiparoj, _ = ruli(["pdffonts", pdf_vojo], 120)
+    if "GlyphLessFont" in tiparoj:
+        return False, "OCR-teksto (GlyphLessFont)"
+    _, teksto, _ = ruli(["pdftotext", pdf_vojo, "-"], 600)
+    signoj = sum(1 for c in teksto if c.isalnum())
+    if signoj < 200 * max(1, np):
+        return False, "malmulte da teksto (%d signoj en %d paĝoj)" % (signoj, np)
+    bildoj = _pdf_bildolistoj(pdf_vojo)
+    grandaj = sum(1 for b in bildoj if b["w"] >= 1400 and b["h"] >= 1800)
+    if grandaj >= 0.5 * max(1, np):
+        return False, "%d paĝgrandaj bildoj en %d paĝoj (skanaĵo)" % (grandaj, np)
+    return True, "%d signoj da teksto, %d paĝgrandaj bildoj" % (signoj, grandaj)
+
+
+def _restarigi_metadatumojn(originalo, nova):
+    """Kopias la XMP kaj la Info-vortaron de la originalo al la nova PDF (gs reskribas ilin)."""
+    import pikepdf
+    provizora = nova + ".meta"
+    with pikepdf.open(originalo) as fonto, pikepdf.open(nova) as celo:
+        m = fonto.Root.get("/Metadata")
+        if m is not None:
+            datumoj = m.read_raw_bytes()
+            nova_m = celo.make_stream(datumoj)
+            try:
+                for k in m.keys():
+                    if k != "/Length":
+                        nova_m[k] = m[k]
+            except Exception:  # noqa: BLE001
+                nova_m["/Type"] = pikepdf.Name.Metadata
+                nova_m["/Subtype"] = pikepdf.Name.XML
+            celo.Root.Metadata = nova_m
+        try:
+            for k in list(celo.docinfo.keys()):
+                if k not in fonto.docinfo:
+                    del celo.docinfo[k]
+            for k, v in fonto.docinfo.items():
+                celo.docinfo[k] = v
+        except Exception:  # noqa: BLE001
+            pass
+        celo.save(provizora)
+    os.replace(provizora, nova)
+
+
+def redukti_pdf_per_ghostscript(pdf_vojo, eligo, agordo):
+    """gs pdfwrite. agordo: '/ebook', '/screen' aŭ None (sen malgrandigo de bildoj).
+    Redonas (sukceso, mesaĝo)."""
+    gs = shutil.which("gs")
+    if not gs:
+        return False, "ghostscript (gs) ne trovita"
+    k = [gs, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=pdfwrite",
+         "-dCompatibilityLevel=1.6", "-dDetectDuplicateImages=true", "-dCompressFonts=true"]
+    if agordo:
+        k.append("-dPDFSETTINGS=%s" % agordo)
+    else:
+        k += ["-dDownsampleColorImages=false", "-dDownsampleGrayImages=false",
+              "-dDownsampleMonoImages=false", "-dAutoFilterColorImages=false",
+              "-dAutoFilterGrayImages=false", "-dColorImageFilter=/FlateEncode",
+              "-dGrayImageFilter=/FlateEncode"]
+    k += ["-sOutputFile=" + eligo, pdf_vojo]
+    try:
+        r = subprocess.run(k, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, errors="replace", timeout=3600)
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+    if r.returncode != 0 or not os.path.isfile(eligo) or os.path.getsize(eligo) == 0:
+        return False, "gs finiĝis kun kodo %s: %s" % (r.returncode, (r.stdout or "").strip()[-200:])
+    if "Error" in (r.stdout or "") and "openjpeg warning" not in (r.stdout or ""):
+        return False, "gs raportis eraron: %s" % r.stdout.strip()[-200:]
+    return True, ""
+
+
+def _anstataŭigi_per_reduktita(pdf_vojo, provizora_pdf):
+    """Movas la originalon al originaloj/ kaj metas la reduktitan PDF-on samloke, samnome."""
+    dosierujo = os.path.dirname(pdf_vojo)
+    originala_dos = os.path.join(dosierujo, ORIGINALOJ_SUBDOSIERUJO)
+    os.makedirs(originala_dos, exist_ok=True)
+    celo_orig = libera_originala_pdf_vojo(pdf_vojo)
+    shutil.move(pdf_vojo, celo_orig)
+    try:
+        shutil.move(provizora_pdf, pdf_vojo)
+    except Exception:
+        shutil.move(celo_orig, pdf_vojo)
+        raise
+    return originala_dos, celo_orig
+
+
+def redukti_pdf_gs_surloke(ero, protokolo, sciigi, kialo=""):
+    """Reduktas PDF-on per Ghostscript laŭ la distingivo de ĝiaj bildoj.
+    Redonas (faritaj_bildoj, eraroj, orig_bajtoj, novaj_bajtoj, originala_dosierujo, haltigita)."""
+    import pikepdf
+    pdf_vojo = os.path.abspath(ero.vojo)
+    orig_bajtoj = os.path.getsize(pdf_vojo)
+    ero.bajtoj_antaŭ = orig_bajtoj
+    try:
+        np = pdf_nombro_da_paĝoj(pdf_vojo)
+    except Exception:  # noqa: BLE001
+        np = ero.paĝoj or 0
+    ppi, n_bildoj = pdf_bilda_distingivo(pdf_vojo)
+    agordo = gs_agordo_laŭ_distingivo(ppi)
+    if ppi is None:
+        protokolo("[%s] neniuj signifaj rastrumaj bildoj → Ghostscript sen malgrandigo de bildoj"
+                  % ero.nomo)
+    else:
+        protokolo("[%s] distingivo de la bildoj: %.0f ppi (mediano de %d signifaj bildoj) → %s"
+                  % (ero.nomo, ppi, n_bildoj,
+                     ("Ghostscript %s" % agordo) if agordo
+                     else "jam malalta; Ghostscript sen malgrandigo de bildoj"))
+    ero.stato = "reduktas per Ghostscript"
+    sciigi(ero)
+    tmp = tempfile.mkdtemp(prefix=".redukto_gs_", dir=os.path.dirname(pdf_vojo))
+    try:
+        provizora = os.path.join(tmp, "gs.pdf")
+        bone, mesaĝo = redukti_pdf_per_ghostscript(pdf_vojo, provizora, agordo)
+        if not bone:
+            ero.stato = "ne reduktita (Ghostscript malsukcesis)"
+            ero.eraro = mesaĝo
+            ero.bajtoj_post = orig_bajtoj
+            ero.progreso = 1.0
+            sciigi(ero)
+            protokolo("[%s] Ghostscript malsukcesis: %s; la PDF restas senŝanĝa" % (ero.nomo, mesaĝo))
+            return 0, 1, orig_bajtoj, orig_bajtoj, "", False
+        try:
+            _restarigi_metadatumojn(pdf_vojo, provizora)
+        except Exception as exc:  # noqa: BLE001
+            protokolo("[%s] averto: metadatumoj ne restaritaj: %s" % (ero.nomo, exc))
+        with pikepdf.open(provizora) as kontrolo:
+            if np and len(kontrolo.pages) != np:
+                raise RuntimeError("la reduktita PDF havas %d paĝojn anstataŭ %d"
+                                   % (len(kontrolo.pages), np))
+        nova_bajtoj = os.path.getsize(provizora)
+        if nova_bajtoj > orig_bajtoj * (1.0 - GS_MINIMUM_ŜPARO):
+            ero.stato = "ne reduktita (Ghostscript ne malgrandigis sufiĉe)"
+            ero.bajtoj_post = orig_bajtoj
+            ero.progreso = 1.0
+            sciigi(ero)
+            protokolo("[%s] Ghostscript: %.2f MB → %.2f MB, malpli ol %d %% da ŝparo; la PDF restas senŝanĝa"
+                      % (ero.nomo, orig_bajtoj / 1048576.0, nova_bajtoj / 1048576.0,
+                         int(GS_MINIMUM_ŜPARO * 100)))
+            return 0, 0, orig_bajtoj, orig_bajtoj, "", False
+        originala_dos, celo_orig = _anstataŭigi_per_reduktita(pdf_vojo, provizora)
+        ero.progreso = 1.0
+        ero.farita_paĝoj = np
+        ero.bajtoj_post = nova_bajtoj
+        ero.stato = "reduktita per Ghostscript (%.1f→%.1f MB)" % (
+            orig_bajtoj / 1048576.0, nova_bajtoj / 1048576.0)
+        sciigi(ero)
+        protokolo("[%s] FARITA · Ghostscript %s · PDF %.2f MB → %.2f MB (-%.1f%%) · originalo: %s"
+                  % (ero.nomo, agordo or "sen malgrandigo",
+                     orig_bajtoj / 1048576.0, nova_bajtoj / 1048576.0,
+                     100.0 * (1.0 - nova_bajtoj / float(orig_bajtoj)), celo_orig))
+        return 1, 0, orig_bajtoj, nova_bajtoj, originala_dos, False
+    except Exception as exc:  # noqa: BLE001
+        ero.stato = "ERARO"
+        ero.eraro = str(exc)
+        ero.bajtoj_post = orig_bajtoj
+        protokolo("[%s] ERARO (Ghostscript): %s; la PDF restas senŝanĝa" % (ero.nomo, ero.eraro))
+        sciigi(ero)
+        return 0, 1, orig_bajtoj, orig_bajtoj, "", False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
 def redukti_pdf_surloke(ero, protokolo, sciigi, halti=None,
                         min_glifo=15.0, min_px=1500, maks_px=2800, kvalito=82,
                         paralela=None):
@@ -2700,11 +2941,20 @@ def redukti_pdf_surloke(ero, protokolo, sciigi, halti=None,
     objgens = sorted(bildoj.keys())
     protokolo("[%s] PDF kun %d paĝoj kaj %d bildoj; reduktita PDF samloke, originalo → %s/"
               % (ero.nomo, np, len(objgens), ORIGINALOJ_SUBDOSIERUJO))
+    try:
+        denaska, kialo_d = pdf_denaske_cifereca(pdf_vojo, pdf, np)
+    except Exception as exc:  # noqa: BLE001
+        denaska, kialo_d = False, "kontrolo malsukcesis: %s" % exc
+    if denaska:
+        pdf.close()
+        protokolo("[%s] denaske cifereca PDF (%s): redukto per Ghostscript" % (ero.nomo, kialo_d))
+        return redukti_pdf_gs_surloke(ero, protokolo, sciigi, kialo_d)
     tmp = tempfile.mkdtemp(prefix=".redukto_pdf_", dir=dosierujo)
     kunteksto = paralela if paralela is not None else _ParalelaRedukto(1)
     propra = paralela is None
     kw = dict(min_glifo=min_glifo, min_px=min_px, maks_px=maks_px, kvalito=kvalito)
-    stato = {"faritaj": 0, "eraroj": 0, "finitaj": 0, "ŝanĝitaj": 0}
+    stato = {"faritaj": 0, "eraroj": 0, "finitaj": 0, "ŝanĝitaj": 0,
+             "bildaj_eraroj": 0, "eraraj_kialoj": collections.Counter()}
     n = max(1, len(objgens))
     ero.stato = "reduktas 0/%d" % len(objgens)
     ero.progreso = 0.0
@@ -2733,9 +2983,16 @@ def redukti_pdf_surloke(ero, protokolo, sciigi, halti=None,
                 ero.eraro = str(e2)
                 protokolo("[%s] ERARO aplikante bildon %d: %s" % (ero.nomo, og[0], e2))
         elif rez["stato"] == "eraro":
+            # ne unu linio por ĉiu bildo: nur kalkulu, resumo poste
             stato["eraroj"] += 1
+            stato["bildaj_eraroj"] += 1
+            kialo_e = rez.get("kialo", "")
+            if "broken data stream" in kialo_e:
+                kialo_e = "broken data stream (JPEG2000?)"
+            elif "unfilterable" in kialo_e:
+                kialo_e = "ne malĉifrebla fluo (JBIG2?)"
+            stato["eraraj_kialoj"][kialo_e[:120]] += 1
             ero.eraro = rez.get("kialo", "")
-            protokolo("[%s] ERARO en bildo %d: %s" % (ero.nomo, og[0], ero.eraro))
         else:
             stato["faritaj"] += 1
             protokolo("[%s] bildo %d ne ŝanĝita (%s)" % (ero.nomo, og[0], rez.get("kialo", "")))
@@ -2759,13 +3016,15 @@ def redukti_pdf_surloke(ero, protokolo, sciigi, halti=None,
             ero.bajtoj_post = None
             sciigi(ero)
             return 0, stato["eraroj"], 0, 0, "", True
+        if stato["bildaj_eraroj"]:
+            protokolo("[%s] %d bildoj ne legeblis (%s); ili restas senŝanĝaj"
+                      % (ero.nomo, stato["bildaj_eraroj"],
+                         "; ".join("%s ×%d" % (k, v) for k, v in stato["eraraj_kialoj"].most_common(3))))
         if stato["ŝanĝitaj"] == 0:
-            ero.stato = "ne reduktita (neniu bildo malgrandiĝis)"
-            ero.progreso = 1.0
-            ero.bajtoj_post = orig_bajtoj
-            sciigi(ero)
-            protokolo("[%s] neniu bildo malgrandiĝis; la PDF restas senŝanĝa" % ero.nomo)
-            return stato["faritaj"], stato["eraroj"], orig_bajtoj, orig_bajtoj, "", False
+            pdf.close()
+            protokolo("[%s] neniu bildo malgrandiĝis → provo per Ghostscript" % ero.nomo)
+            shutil.rmtree(tmp, ignore_errors=True)
+            return redukti_pdf_gs_surloke(ero, protokolo, sciigi)
         pdf.save(provizora_pdf)
         pdf.close()
         # kontrolu la provizoran PDF-on antaŭ ol movi la originalon
@@ -2775,13 +3034,9 @@ def redukti_pdf_surloke(ero, protokolo, sciigi, halti=None,
                                    % (len(kontrolo.pages), np))
         nova_bajtoj = os.path.getsize(provizora_pdf)
         if nova_bajtoj >= orig_bajtoj:
-            ero.stato = "ne reduktita (ne pli malgranda)"
-            ero.progreso = 1.0
-            ero.bajtoj_post = orig_bajtoj
-            sciigi(ero)
-            protokolo("[%s] la rezulto ne estas pli malgranda (%.2f MB ≥ %.2f MB); la PDF restas senŝanĝa"
-                      % (ero.nomo, nova_bajtoj / 1048576.0, orig_bajtoj / 1048576.0))
-            return stato["faritaj"], stato["eraroj"], orig_bajtoj, orig_bajtoj, "", False
+            protokolo("[%s] la bilda redukto ne malgrandigis la PDF-on → provo per Ghostscript" % ero.nomo)
+            shutil.rmtree(tmp, ignore_errors=True)
+            return redukti_pdf_gs_surloke(ero, protokolo, sciigi)
         originala_dos = os.path.join(dosierujo, ORIGINALOJ_SUBDOSIERUJO)
         os.makedirs(originala_dos, exist_ok=True)
         celo_orig = libera_originala_pdf_vojo(pdf_vojo)
