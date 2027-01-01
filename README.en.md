@@ -2,7 +2,7 @@
 
 Languages: [Esperanto](README.md) · **English** · [Castellano](README.es.md)
 
-**Tekstrekonilo** is a graphical OCR tool (Tkinter) for the [BitArkivo](https://bitarkivo.org) magazines. It recognises text with **ocrmypdf** + **tesseract** (Esperanto `epo` is always enabled), writes PDF/A-2, extracts `.ocr.<languages>.txt` files, and reduces scanned images.
+**Tekstrekonilo** is a graphical OCR tool (Tkinter) for the [BitArkivo](https://bitarkivo.org) magazines. It recognises text with **ocrmypdf** + **tesseract** (Esperanto `epo` is always enabled), writes PDF/A-2, extracts `.ocr.[languages].txt` files, and reduces scanned images.
 
 ![Tekstrekonilo, Reduce tab](docs/tekstrekonilo_ekrankapturo.png)
 
@@ -16,9 +16,9 @@ The screenshot shows PDF reduction for *Espero Katolika*: size before/after, pro
 - **Krei ocr.txt** extracts existing text (`pdftotext -layout`) in parallel, up to the CPU target; it does not run a new OCR pass.
 - **Redukti** (Reduce) tab: compresses images or PDFs; originals go to `originaloj/`.
 - CPU slider (20–90%), stoppable jobs, sound/notification, and optional suspend when finished.
-- Log in the window and in `<folder>/_progreso.log`.
+- Log in the window and in `[folder]/_progreso.log`.
 
-OCR PDF/A files go to `<folder>/_pdfa/`. Text files are named `<source>.ocr.<languages>.txt` (for example `.ocr.epo.nor.txt`).
+OCR PDF/A files go to `[folder]/_pdfa/`. Text files are named `[source].ocr.[languages].txt` (for example `.ocr.epo.nor.txt`).
 
 ## Dependencies
 
