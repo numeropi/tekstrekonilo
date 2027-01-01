@@ -591,15 +591,17 @@ def certigi_analizon(ero, eliga_dosierujo=None, protokolo=None):
 
 
 SEN_TEKSTO_MESAĜO = "neniu teksta tavolo — uzu la butonon OCR"
-NUR_TEKSTO_MAKS_JOBOJ = 2     # «Krei ocr.txt»: maksimume tiom da kernoj por unu ero
 
 
-def pdf_teksta_tavolo(vojo):
+def pdf_teksta_tavolo(vojo, ruli_fn=None):
     """Ĉu la PDF jam havas tekstan tavolon (OCR aŭ denaska teksto)?
 
     Redonas (havas, priskribo). Uzata de «Krei ocr.txt»: se jes, la teksto estas
-    nur eltirata per pdftotext -layout, sen refari la OCR-on."""
-    _, info, _ = ruli(["pdfinfo", vojo], 60)
+    nur eltirata per pdftotext -layout, sen refari la OCR-on.
+    ruli_fn: optional runner with the same signature as ruli() (used by Laboro
+    so Halt/CPU-pause can signal the child processes)."""
+    ruli_fn = ruli_fn or ruli
+    _, info, _ = ruli_fn(["pdfinfo", vojo], 60)
     paĝoj = 0
     for linio in info.splitlines():
         if linio.startswith("Pages:"):
@@ -607,9 +609,9 @@ def pdf_teksta_tavolo(vojo):
                 paĝoj = int(linio.split(":", 1)[1].strip())
             except ValueError:
                 paĝoj = 0
-    _, tiparoj, _ = ruli(["pdffonts", vojo], 180)
+    _, tiparoj, _ = ruli_fn(["pdffonts", vojo], 180)
     n_tiparoj = sum(1 for l in tiparoj.splitlines()[2:] if l.strip())
-    _, teksto, _ = ruli(["pdftotext", vojo, "-"], 900)
+    _, teksto, _ = ruli_fn(["pdftotext", vojo, "-"], 900)
     signoj = sum(1 for c in teksto if c.isalnum())
     mezumo = signoj / float(max(1, paĝoj))
     havas = signoj >= 25 and (mezumo >= 25 or (n_tiparoj > 0 and mezumo >= 10))
@@ -1128,7 +1130,10 @@ class Laboro(threading.Thread):
         if self.paŭzita:
             self.paŭzita = False
             self._signalo(signal.SIGCONT)
-            self.ero.stato = "laboras (%d kernoj)" % self.taskoj
+            if self.opcioj.get("nur_teksto"):
+                self.ero.stato = "elprenas tekston (pdftotext)"
+            else:
+                self.ero.stato = "laboras (%d kernoj)" % self.taskoj
             self.protokolo("[%s] daŭrigita" % self.ero.nomo)
             self.sciigi(self.ero)
 
@@ -1136,6 +1141,36 @@ class Laboro(threading.Thread):
         self.haltigita = True
         self._signalo(signal.SIGCONT)
         self._signalo(signal.SIGTERM)
+
+    def _ruli(self, argumentoj, tempolimo=120):
+        """Run a command like ruli(), keeping the child in a new process group
+        so pause (SIGSTOP) and Halt (SIGTERM) can reach pdftotext/pdfinfo."""
+        if self.haltigita:
+            return -1, "", "haltigita"
+        try:
+            self.procezo = subprocess.Popen(
+                argumentoj, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, errors="replace",
+                start_new_session=True)
+            if self.paŭzita:
+                self._signalo(signal.SIGSTOP)
+            try:
+                el, er = self.procezo.communicate(timeout=tempolimo)
+            except subprocess.TimeoutExpired:
+                self._signalo(signal.SIGTERM)
+                try:
+                    el, er = self.procezo.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._signalo(signal.SIGKILL)
+                    el, er = self.procezo.communicate()
+                return -1, el or "", "tempolimo superita"
+            if self.haltigita:
+                return -1, el or "", "haltigita"
+            return self.procezo.returncode, el or "", er or ""
+        except OSError as e:
+            return -1, "", str(e)
+        finally:
+            self.procezo = None
 
     # --- la laboro --------------------------------------------------------
     def run(self):
@@ -1362,7 +1397,7 @@ class Laboro(threading.Thread):
         la ĝeneralaj. Redonas "farita", "sen_teksto" aŭ "pdftotext_malsukcesis"."""
         ero = self.ero
         try:
-            havas, priskribo = pdf_teksta_tavolo(ero.vojo)
+            havas, priskribo = pdf_teksta_tavolo(ero.vojo, self._ruli)
         except Exception as e:  # noqa: BLE001
             havas, priskribo = False, "kontrolo malsukcesis: %s" % e
         if not havas:
@@ -1380,7 +1415,12 @@ class Laboro(threading.Thread):
         provizora = celo + ".tmp"
         ero.stato = "elprenas tekston (pdftotext)"
         self.sciigi(ero)
-        kodo, _, er = ruli(["nice", "-n", "10", "pdftotext", "-layout", ero.vojo, provizora], 1800)
+        kodo, _, er = self._ruli(
+            ["nice", "-n", "10", "pdftotext", "-layout", ero.vojo, provizora], 1800)
+        if self.haltigita:
+            if os.path.exists(provizora):
+                os.remove(provizora)
+            return "haltigita"
         if kodo != 0 or not os.path.isfile(provizora) or os.path.getsize(provizora) == 0:
             if os.path.exists(provizora):
                 os.remove(provizora)
@@ -1667,8 +1707,8 @@ class Planilo(threading.Thread):
                        % (len(self.eroj), NPROC, self.celo, self.baza_buĝeto()))
         nur_teksto = bool(self.opcioj.get("nur_teksto"))
         if nur_teksto:
-            self.protokolo("Nur teksto: la eroj estas prilaborataj unu post la alia "
-                           "(maksimume %d kernoj por ero)" % NUR_TEKSTO_MAKS_JOBOJ, kruda=True)
+            self.protokolo("Nur teksto: la eroj estas prilaborataj paralele "
+                           "(ĝis %d samtempe, 1 kerno por ero)" % self.baza_buĝeto(), kruda=True)
         while (atendantaj or self.kurantaj) and not self.haltigi_peto:
             for l in list(self.kurantaj):
                 if not l.is_alive():
@@ -1713,25 +1753,44 @@ class Planilo(threading.Thread):
             else:
                 self._malmarkitaj_ekde = None
             libera = buĝeto - uzataj
-            if (atendantaj and libera > 0 and not any(l.paŭzita for l in self.kurantaj)
-                    and not (nur_teksto and self.kurantaj)):
-                n = 1 if nur_teksto else min(len(atendantaj), libera)
-                taskoj = max(1, libera // n)
+            if (atendantaj and libera > 0 and not any(l.paŭzita for l in self.kurantaj)):
                 if nur_teksto:
-                    taskoj = min(taskoj, NUR_TEKSTO_MAKS_JOBOJ)
-                indekso = next((i for i, e in enumerate(atendantaj)
-                                if not ero_prokrastita_pro_malmarko(e)), None)
-                if indekso is None:
-                    # ĉiuj atendantaj estas malmarkitaj: atendu remarkon aŭ finon
-                    time.sleep(0.5)
-                    continue
-                ero = atendantaj[indekso]
-                del atendantaj[indekso]
-                lingvoj = normigi_lingvojn(ero.lingvoj or self.ĝeneralaj_lingvoj)
-                self.lastaj_lingvoj = lingvoj
-                l = Laboro(ero, lingvoj, taskoj, self.opcioj, self.protokolo, self.sciigi)
-                self.kurantaj.append(l)
-                l.start()
+                    # pdftotext is single-threaded: one core per item, fill the budget now
+                    lanĉitaj = 0
+                    while atendantaj and libera > 0:
+                        indekso = next((i for i, e in enumerate(atendantaj)
+                                        if not ero_prokrastita_pro_malmarko(e)), None)
+                        if indekso is None:
+                            break
+                        ero = atendantaj[indekso]
+                        del atendantaj[indekso]
+                        lingvoj = normigi_lingvojn(ero.lingvoj or self.ĝeneralaj_lingvoj)
+                        self.lastaj_lingvoj = lingvoj
+                        l = Laboro(ero, lingvoj, 1, self.opcioj, self.protokolo, self.sciigi)
+                        self.kurantaj.append(l)
+                        l.start()
+                        libera -= 1
+                        lanĉitaj += 1
+                    if lanĉitaj == 0:
+                        # all waiting items are unmarked: wait for remark or finish
+                        time.sleep(0.5)
+                        continue
+                else:
+                    n = min(len(atendantaj), libera)
+                    taskoj = max(1, libera // n)
+                    indekso = next((i for i, e in enumerate(atendantaj)
+                                    if not ero_prokrastita_pro_malmarko(e)), None)
+                    if indekso is None:
+                        # ĉiuj atendantaj estas malmarkitaj: atendu remarkon aŭ finon
+                        time.sleep(0.5)
+                        continue
+                    ero = atendantaj[indekso]
+                    del atendantaj[indekso]
+                    lingvoj = normigi_lingvojn(ero.lingvoj or self.ĝeneralaj_lingvoj)
+                    self.lastaj_lingvoj = lingvoj
+                    l = Laboro(ero, lingvoj, taskoj, self.opcioj, self.protokolo, self.sciigi)
+                    self.kurantaj.append(l)
+                    l.start()
             if nun - lasta_stato >= 30:
                 lasta_stato = nun
                 self.protokolo(self.stata_linio(), kruda=True)
